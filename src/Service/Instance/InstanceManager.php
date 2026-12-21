@@ -3387,28 +3387,64 @@ private function lxc_is_running(string $lxc_name): bool
      */
     public function deleteOS(string $descriptor){
         $operatingSystem = json_decode($descriptor, true, 4096, JSON_OBJECT_AS_ARRAY);
-        $this->logger->debug("[instanceManager:deleteOS]::JSON received in deleteOS", 
+        if (!is_array($operatingSystem)) {
+            $operatingSystem = [];
+        }
+        $this->logger->debug("[instanceManager:deleteOS]::JSON received in deleteOS",
             InstanceLogMessage::SCOPE_PRIVATE,
             ["instance" => $operatingSystem]
         );
-        
-        switch(strtolower($operatingSystem["hypervisor"])){
+
+        $name = (string) ($operatingSystem["os_imagename"] ?? "");
+        $hypervisor = strtolower((string) ($operatingSystem["hypervisor"] ?? ""));
+
+        //No uuid because we have no instance in this function
+        $options = array(
+                "os_imagename" => $name,
+                "state" => InstanceActionMessage::ACTION_DELETEOS,
+                "workerIP" => $operatingSystem["Worker_Dest_IP"] ?? null,
+                "hypervisor" => $operatingSystem["hypervisor"] ?? null,
+                "user_id" => $operatingSystem["user_id"] ?? null,
+                );
+
+        // Input validation : a bad name must never reach a shell command or a path
+        $allowedExtensions = $hypervisor === "qemu" ? ['qcow2', 'img', 'raw', 'ova'] : null;
+        if (!$this->isValidReferenceName($name, $allowedExtensions)) {
+            $this->logger->error("[InstanceManager:deleteOS]::Invalid os_imagename", InstanceLogMessage::SCOPE_PRIVATE,
+                ["instance" => $name]
+            );
+            return array("uuid"=>$name,"state"=>InstanceStateMessage::STATE_ERROR,
+                "error" => true,
+                "message" => "invalid os_imagename",
+                "options" => $options + ["error" => "invalid os_imagename"]
+                );
+        }
+
+        switch($hypervisor){
             case "qemu":
-                $this->qemu_delete("",$this->kernel->getProjectDir()."/images/".$operatingSystem["os_imagename"]);
+                // Idempotent: qemu_delete() is a no-op (logged) when the file
+                // is already absent. The leftover .part is cleaned up too.
+                $file = $this->kernel->getProjectDir()."/images/".$name;
+                $this->qemu_delete("",$file);
+                $this->qemu_delete("",$file.".part");
                 break;
             case "lxc":
-                $this->lxc_delete($operatingSystem["os_imagename"]);
+                // Idempotent: lxc_delete() is a no-op when the container is absent
+                $this->lxc_delete($name);
                 break;
+            default:
+                $this->logger->error("[InstanceManager:deleteOS]::Unknown hypervisor: ".$hypervisor, InstanceLogMessage::SCOPE_PRIVATE,
+                    ["instance" => $name]
+                );
+                return array("uuid"=>$name,"state"=>InstanceStateMessage::STATE_ERROR,
+                    "error" => true,
+                    "message" => "unknown hypervisor",
+                    "options" => $options + ["error" => "unknown hypervisor"]
+                    );
         }
-        //No uuid because we have no instance in this function
-        return array("uuid"=>$operatingSystem["os_imagename"],"state"=>InstanceStateMessage::STATE_OS_DELETED ,
-            "options" => array(
-                    "os_imagename" => $operatingSystem["os_imagename"],
-                    "state" => InstanceActionMessage::ACTION_DELETEOS,
-                    "workerIP" => $operatingSystem["Worker_Dest_IP"],
-                    "hypervisor" => $operatingSystem["hypervisor"],
-                    "user_id" => $operatingSystem["user_id"],
-                    )
+
+        return array("uuid"=>$name,"state"=>InstanceStateMessage::STATE_OS_DELETED ,
+            "options" => $options
             );
     }
 
@@ -3418,12 +3454,16 @@ private function lxc_is_running(string $lxc_name): bool
      */
     public function renameOS(string $descriptor, int $id){
         $error=false;
+        $error_message="";
         $name_received = json_decode($descriptor, true, 4096, JSON_OBJECT_AS_ARRAY);
+        if (!is_array($name_received)) {
+            $name_received = [];
+        }
         $this->logger->debug("JSON received in renameOS", InstanceLogMessage::SCOPE_PRIVATE, ["instance" => $name_received]);
         
-        $source=$name_received['old_name'];
-        $destination=$name_received['new_name'];
-        $hypervisor=$name_received['hypervisor'];
+        $source=(string) $name_received['old_name'];
+        $destination=(string) $name_received['new_name'];
+        $hypervisor=(string) $name_received['hypervisor'];
 
         $this->logger->debug("new name", InstanceLogMessage::SCOPE_PRIVATE, ["hypervisor" => $hypervisor ,
     "source" => $source, "new_name" => $destination]);
@@ -3431,13 +3471,28 @@ private function lxc_is_running(string $lxc_name): bool
         switch(strtolower($hypervisor)) {
             case "qemu":
                 $this->logger->debug("[InstanceManager:renameOS]::Rename image qemu from ".$this->kernel->getProjectDir()."/images/".$source." to ".$this->kernel->getProjectDir()."/images/".$destination, InstanceLogMessage::SCOPE_PRIVATE, []);
-                $this->qemu_rename($this->kernel->getProjectDir()."/images/".$source,$this->kernel->getProjectDir()."/images/".$destination);
+                $sourcePath=$this->kernel->getProjectDir()."/images/".$source;
+                $destinationPath=$this->kernel->getProjectDir()."/images/".$destination;
+                if (!is_file($sourcePath)) {
+                    $error=true;
+                    $error_message="source image not found: ".$sourcePath;
+                } elseif (file_exists($destinationPath)) {
+                    $error=true;
+                    $error_message="destination image already exists: ".$destinationPath;
+                } else {
+                    $this->qemu_rename($sourcePath,$destinationPath);
+                }
                 break;
             case "lxc":
                 if (!$this->lxc_clone($source,$destination))
                     $this->lxc_destroy($source);
                 else
                     $error=true;
+                $error_message="LXC clone from ".$source." to ".$destination." failed";
+                break;
+            default:
+                $error=true;
+                $error_message="unknown hypervisor: ".$hypervisor;
                 break;
         }
         if (!$error)
@@ -3445,11 +3500,14 @@ private function lxc_is_running(string $lxc_name): bool
             return array("uuid"=>$id,"state"=>InstanceStateMessage::STATE_RENAMED ,"options"=> null);
         else
             return array("uuid"=>$id,"state"=>InstanceStateMessage::STATE_ERROR ,
+            "error" => true,
+            "message" => $error_message,
             "options"=> [
                 "state" =>InstanceActionMessage::ACTION_RENAMEOS,
                 "old_name" => $source,
-                "new_name" => $destination]
-        );
+                "new_name" => $destination,
+                "error" => $error_message]
+            );
     }
 
     /**
@@ -3789,6 +3847,170 @@ private function lxc_is_running(string $lxc_name): bool
         return $adress;
     }
 
+    /**
+     * Strict validation of a reference file name (image/ISO/LXC template)
+     * received in a message: basename only, never a path, never ".", "..",
+     * and a safe character set. A name failing this check must never be
+     * interpolated in a shell command or a filesystem path.
+     *
+     * @param string $name              Name to validate
+     * @param array|null $allowedExtensions When not null, the file extension must be one of these (lowercase)
+     */
+    private function isValidReferenceName(string $name, ?array $allowedExtensions = null): bool
+    {
+        if ($name === '' || strlen($name) > 255) {
+            return false;
+        }
+        if ($name === '.' || $name === '..' || basename($name) !== $name) {
+            return false;
+        }
+        if (preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]*$/D', $name) !== 1) {
+            return false;
+        }
+        if ($allowedExtensions !== null) {
+            $extension = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+            if (!in_array($extension, $allowedExtensions, true)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Validate an LXC base template name: a safe reference name, and never a
+     * UUID (lab instances are UUID-named containers and must never be
+     * replicated or deleted by the file synchronisation).
+     */
+    private function isLxcTemplateName(string $name): bool
+    {
+        if (preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/Di', $name)) {
+            return false;
+        }
+        return $this->isValidReferenceName($name);
+    }
+
+    /**
+     * Download a file over HTTP(S) with memory-safe streaming, Range-based
+     * resume and atomic publication:
+     *
+     *  - the content is written directly to "<destination>.part" (CURLOPT_FILE,
+     *    the whole file is never held in PHP memory),
+     *  - an interrupted download is resumed with a "Range" header,
+     *  - if the server answers 200 although a Range was requested, the .part is
+     *    truncated and re-downloaded from zero (never concatenated),
+     *  - the final size (and the SHA-256 hash when one was provided) are
+     *    verified before the .part is atomically renamed to the final name.
+     *
+     * Idempotent: a final file already present with the expected size (and
+     * hash when provided) is kept as-is.
+     *
+     * @param string      $url            Source URL
+     * @param string      $destination    Final local path (the .part lives in the same directory)
+     * @param int|null    $expectedSize   Expected size in bytes, when known
+     * @param string|null $expectedSha256 Expected SHA-256 (case-insensitive), when known
+     * @param string      $logUuid        Identifier used in the logs
+     * @return array{size: int, sha256: string|null}
+     * @throws \RuntimeException When the download cannot be completed or verified
+     */
+    private function download_file_streaming(string $url, string $destination, ?int $expectedSize = null, ?string $expectedSha256 = null, string $logUuid = ""): array
+    {
+        $filesystem = new Filesystem();
+        $partialPath = $destination . '.part';
+
+        // Idempotency : an already present final file is kept unless the
+        // expected size/hash prove that it is corrupt or stale.
+        if (is_file($destination)) {
+            $size = filesize($destination);
+            $valid = true;
+            if ($expectedSize !== null && $size !== $expectedSize) {
+                $valid = false;
+            }
+            if ($valid && $expectedSha256 !== null && hash_file('sha256', $destination) !== strtolower($expectedSha256)) {
+                $valid = false;
+            }
+            if ($valid) {
+                $this->logger->debug('[InstanceManager:download_file_streaming]::File already present and consistent, skipping the download.', InstanceLogMessage::SCOPE_PRIVATE, [
+                    'path' => $destination,
+                    'size' => $size,
+                    'instance' => $logUuid,
+                ]);
+                return ['size' => $size, 'sha256' => $expectedSha256 !== null ? strtolower($expectedSha256) : null];
+            }
+            $this->logger->warning('[InstanceManager:download_file_streaming]::Existing file does not match the expected size/hash, re-downloading it.', InstanceLogMessage::SCOPE_PRIVATE, [
+                'path' => $destination,
+                'size' => $size,
+                'expected_size' => $expectedSize,
+                'instance' => $logUuid,
+            ]);
+            $filesystem->remove([$destination, $partialPath]);
+        }
+
+        $filesystem->mkdir(dirname($destination));
+
+        $maxRetries = 3;
+        $attempt = 0;
+        $success = false;
+        while ($attempt < $maxRetries && !$success) {
+            $attempt++;
+            $resumeOffset = $filesystem->exists($partialPath) ? (int) filesize($partialPath) : 0;
+            if ($resumeOffset > 0) {
+                $this->logger->info("Resuming download from byte {$resumeOffset} (attempt {$attempt}/{$maxRetries}).", InstanceLogMessage::SCOPE_PRIVATE, [
+                    'path' => $destination,
+                    'instance' => $logUuid,
+                ]);
+            } else {
+                $this->logger->debug("[InstanceManager:download_file_streaming]::Starting fresh download (attempt {$attempt}/{$maxRetries}).", InstanceLogMessage::SCOPE_PRIVATE, [
+                    'path' => $destination,
+                    'instance' => $logUuid,
+                ]);
+            }
+
+            $success = $this->download_with_range($url, $partialPath, $resumeOffset, $logUuid);
+
+            if (!$success && $attempt < $maxRetries) {
+                $finalSize = $filesystem->exists($partialPath) ? filesize($partialPath) : 0;
+                $this->logger->warning("[InstanceManager:download_file_streaming]::Download attempt {$attempt} failed (partial: {$finalSize} bytes), retrying...", InstanceLogMessage::SCOPE_PRIVATE, [
+                    'path' => $destination,
+                    'instance' => $logUuid,
+                ]);
+            }
+        }
+
+        if (!$success) {
+            $filesystem->remove($partialPath);
+            throw new \RuntimeException("Download failed for {$url} after {$maxRetries} attempts");
+        }
+
+        $size = (int) filesize($partialPath);
+
+        // Verify the final size before publishing the file
+        if ($expectedSize !== null && $size !== $expectedSize) {
+            $filesystem->remove($partialPath);
+            throw new \RuntimeException("Downloaded size {$size} does not match the expected size {$expectedSize} for {$url}");
+        }
+
+        // Verify the hash only when one was provided (stays cheap on multi-GB files)
+        $sha256 = null;
+        if ($expectedSha256 !== null) {
+            $sha256 = hash_file('sha256', $partialPath);
+            if ($sha256 !== strtolower($expectedSha256)) {
+                $filesystem->remove($partialPath);
+                throw new \RuntimeException("SHA-256 hash mismatch for {$url}");
+            }
+        }
+
+        // Atomic publication: same directory, so the rename is atomic
+        $filesystem->rename($partialPath, $destination);
+
+        $this->logger->info('[InstanceManager:download_file_streaming]::File downloaded successfully.', InstanceLogMessage::SCOPE_PUBLIC, [
+            'path' => $destination,
+            'size' => $size,
+            'instance' => $logUuid,
+        ]);
+
+        return ['size' => $size, 'sha256' => $sha256];
+    }
+
     // param string : type : must be image or iso
     private function get_filesize_download($url,$type) {
         
@@ -3853,9 +4075,14 @@ private function lxc_is_running(string $lxc_name): bool
     }
 
 
-    // $source : image source to download
+    // $source : image source to download (external URL or front-uploaded file name)
     // $uuid : $uuid of the device that need this image
     // $type : string, must be "images" or "iso"
+    //
+    // Memory-safe: the file is streamed to "<name>.part" in the destination
+    // directory (never held in PHP memory), resumed with HTTP Range, verified
+    // (size) and atomically renamed. Idempotent: a file already present in the
+    // cache is kept as-is.
     private function download_http_image($source,$uuid,$type){
         $isUrl = filter_var($source, FILTER_VALIDATE_URL);
 
@@ -3867,6 +4094,20 @@ private function lxc_is_running(string $lxc_name): bool
             $url = "https://" . $this->front_ip . "/uploads/" . $type . "/" . basename($source);
         }
 
+        $image_dst=$this->kernel->getProjectDir() . "/".$type."/" . basename($source);
+
+        if (is_file($image_dst)) {
+            $this->logger->debug('[InstanceManager:download_http_image]::Image already in cache.', InstanceLogMessage::SCOPE_PRIVATE, [
+                "image" => $source,
+                'instance' => $uuid,
+                "path" => $image_dst
+            ]);
+            return true;
+        }
+
+        // The HEAD size is used to verify the download; a failure is not fatal
+        // (e.g. a chunked response without Content-Length).
+        $expectedSize = null;
         try {
             $this->logger->debug('[InstanceManager:download_http_image]::Get size of the file : ', InstanceLogMessage::SCOPE_PRIVATE, [
                 "url" => $url,
@@ -3874,94 +4115,32 @@ private function lxc_is_running(string $lxc_name): bool
                 "type" => $type
             ]);
 
-            $fileSize=$this->get_filesize_download($url,$type);
-        
-            $this->logger->info('The image size to download is '.round($fileSize*1e-6, 2).'MB.', InstanceLogMessage::SCOPE_PUBLIC, [
+            $fileSize = $this->get_filesize_download($url,$type);
+            if ($fileSize > 0) {
+                $expectedSize = (int) $fileSize;
+            }
+
+            $this->logger->info('The image size to download is '.round($fileSize/1048576, 2).'MB.', InstanceLogMessage::SCOPE_PUBLIC, [
                 "image" => $source,
                 'instance' => $uuid
             ]);
         } catch (\RuntimeException $e) {
-            $this->logger->error('Failed to get file size: ' . $e->getMessage(), InstanceLogMessage::SCOPE_PRIVATE, [
+            $this->logger->warning('Could not determine the remote file size, the size check will be skipped: ' . $e->getMessage(), InstanceLogMessage::SCOPE_PRIVATE, [
                 'instance' => $uuid,
                 'image' => $source
             ]);
-            return false;
         }
 
-        $image_dst=$this->kernel->getProjectDir() . "/".$type."/" . basename($source);
-
-        // Initialisation de curl
-        $ch = curl_init($url);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);  // Suit les redirections automatiquement
-        curl_setopt($ch, CURLOPT_MAXREDIRS, 5);  // Limite le nombre de redirections
-        curl_setopt($ch, CURLOPT_TIMEOUT, 12000);  // Équivalent du setTimeout
-
-        $verify_ssl = (strpos($url, $this->front_ip) === false);
-
-        // Gestion SSL (adaptez selon votre variable $verify_ssl si elle existe)
-        if (!$verify_ssl) {
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
-        } else {
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
-        }
-        
-        // Exécution du téléchargement
-        $fileContent = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $curlError = curl_error($ch);
-        curl_close($ch);
-        
-        // Vérification des erreurs
-        if ($fileContent === false || $httpCode >= 400) {
-            $this->logger->error('Image download failed.', InstanceLogMessage::SCOPE_PUBLIC, [
+        try {
+            $this->download_file_streaming($url, $image_dst, $expectedSize, null, $uuid);
+            return true;
+        } catch (\Throwable $e) {
+            $this->logger->error('Image download failed: ' . $e->getMessage(), InstanceLogMessage::SCOPE_PUBLIC, [
                 "source" => $source,
-                'instance' => $uuid,
-                'http_code' => $httpCode,
-                'error' => $curlError
+                'instance' => $uuid
             ]);
             return false;
         }
-        
-        // Sauvegarde du fichier
-        $bytesWritten = file_put_contents($image_dst, $fileContent);
-        
-        if ($bytesWritten === false) {
-            $this->logger->error('Failed to write downloaded file.', InstanceLogMessage::SCOPE_PUBLIC, [
-                "source" => $source,
-                'instance' => $uuid,
-                'destination' => $image_dst
-            ]);
-            return false;
-        }
-        
-        $fileSize_downloaded = filesize($image_dst);
-        
-        // Vérification de la taille téléchargée
-        if ($fileSize_downloaded != $fileSize) {
-            $this->logger->error('Downloaded file size mismatch.', InstanceLogMessage::SCOPE_PUBLIC, [
-                "source" => $source,
-                'instance' => $uuid,
-                'size_downloaded' => $fileSize_downloaded,
-                'size_expected' => $fileSize
-            ]);
-            // Nettoyer le fichier partiellement téléchargé
-            if (file_exists($image_dst)) {
-                unlink($image_dst);
-            }
-            return false;
-        }
-        
-        $this->logger->info('Image downloaded successfully.', InstanceLogMessage::SCOPE_PUBLIC, [
-            "source" => $source,
-            'instance' => $uuid,
-            'size_downloaded' => $fileSize_downloaded,
-            'size_origin' => $fileSize
-        ]);
-        
-        return true;
     }
 
     // $source : image source to download
@@ -4408,198 +4587,488 @@ private function lxc_is_running(string $lxc_name): bool
      * @throws ProcessFailedException When a process failed to run.
      * @return array ["state", "uuid", "options"=array("newOs_id", "newDevice_id", "new_os_name", "new_os_imagename")]
      */
+    /**
+     * Replicate a reference file (QEMU image, ISO or LXC base template) from
+     * this worker to another worker (ACTION_COPY2WORKER_DEV, nightly sync).
+     *
+     * Routing is done on "file_type" when provided (new descriptors) and falls
+     * back to "hypervisor" for the legacy descriptors.
+     *
+     * @return array Result array with state, uuid, and options
+     */
     public function copy2worker(string $descriptor) {
-        $result="";
         $os_to_copy = json_decode($descriptor, true, 4096, JSON_OBJECT_AS_ARRAY);
-        $state=InstanceStateMessage::STATE_OS_COPIED;
-
-        $this->logger->debug("[InstanceManager:copy2worker]::Enter in copy2worker process ",InstanceLogMessage::SCOPE_PRIVATE);
-
-        $publicKeyFile=$this->getParameter('app.ssh.worker.publickey');
-        $privateKeyFile=$this->getParameter('app.ssh.worker.privatekey');
-        $ssh_user=$this->getParameter('app.ssh.worker.user');
-        $ssh_password=$this->getParameter('app.ssh.worker.passwd');
-
-        $cible=$ssh_user."@".$os_to_copy["Worker_Dest_IP"];
-        
-        $this->logger->debug("[InstanceManager:copy2worker]::Copy process to worker: ".$descriptor,InstanceLogMessage::SCOPE_PRIVATE);
-        $this->logger->debug("[InstanceManager:copy2worker]::Copy ".$os_to_copy["hypervisor"]." image ".$os_to_copy["os_imagename"]." to worker: ".$os_to_copy["Worker_Dest_IP"],InstanceLogMessage::SCOPE_PRIVATE);
-        $this->logger->info("Receive request to copy ".$os_to_copy["hypervisor"]." image ".$os_to_copy["os_imagename"]." to worker: ".$os_to_copy["Worker_Dest_IP"],InstanceLogMessage::SCOPE_PRIVATE, [
-            'instance' => $os_to_copy["os_imagename"],
-            "uuid"=>$os_to_copy['os_imagename'],
-            "options" => [ "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                            "worker_dest_ip" => $os_to_copy["Worker_Dest_IP"]
-                        ]
-              ]);
-        switch (strtolower($os_to_copy["hypervisor"])) {
-            case "qemu":
-                $local_file="/opt/remotelabz-worker/images/".$os_to_copy["os_imagename"];
-                $remote_file=$local_file;
-
-                $this->logger->info("Send ".$local_file." file via rsync to ".$os_to_copy["Worker_Dest_IP"].":".$remote_file, InstanceLogMessage::SCOPE_PRIVATE,
-                    [
-                        'instance' => $os_to_copy["os_imagename"],
-                        'uuid' => $os_to_copy['os_imagename'],
-                    ]);
-
-                $ssh_options='-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes';
-                $command=sprintf(
-                    'sudo rsync -az --partial -e "ssh -i %s %s" %s %s:%s',
-                    escapeshellarg($privateKeyFile),
-                    $ssh_options,
-                    escapeshellarg($local_file),
-                    escapeshellarg($cible),
-                    escapeshellarg($remote_file)
-                );
-
-                $process=Process::fromShellCommandline($command);
-                $process->setTimeout(3600);
-                try {
-                    $process->run(function ($type, $buffer) {
-                        $this->logger->debug("{InstanceManager:copy2worker]::qemu RSYNC: ".$buffer, InstanceLogMessage::SCOPE_PRIVATE);
-                    });
-                    if (!$process->isSuccessful()) {
-                        throw new ProcessFailedException($process);
-                    }
-                } catch (ProcessFailedException $exception) {
-                    $this->logger->error("Error in remote qemu image copy ! ", InstanceLogMessage::SCOPE_PUBLIC, [
-                        'instance' => $os_to_copy["os_imagename"],
-                        "uuid" => $os_to_copy['os_imagename'],
-                        'error' => true,
-                        "options" => [
-                            "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                            'error' => $exception->getProcess()->getOutput() . $exception->getProcess()->getErrorOutput(),
-                            'worker_dest_ip' => $os_to_copy["Worker_Dest_IP"]
-                                    ]
-                            ]);
-                    $result=array("state" => InstanceStateMessage::STATE_OS_COPIED,
-                                            "uuid" => $os_to_copy["os_imagename"],
-                                            "error" => true,
-                                            "message" => $exception->getProcess()->getOutput(),
-                                            "options" => [ "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                                        'worker_dest_ip' => $os_to_copy["Worker_Dest_IP"],
-                                                        'error' => $exception->getProcess()->getOutput()
-                                                        ]
-                                );
-                } catch (ProcessTimedOutException $exception) {
-                    $this->logger->error("RSync timed out for ".$local_file, InstanceLogMessage::SCOPE_PRIVATE, [
-                        'error' => $exception->getMessage(),
-                        'instance' => $os_to_copy["os_imagename"]
-                    ]);
-                    $result=array("state" => InstanceStateMessage::STATE_OS_COPIED,
-                                    "uuid" => $os_to_copy["os_imagename"],
-                                    "error" => true,
-                                    "message" => "RSync timed out",
-                                    "options" => [ "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                                'worker_dest_ip' => $os_to_copy["Worker_Dest_IP"],
-                                                'error' => "RSync timed out"
-                                                ]
-                            );
-                }
-                if (!isset($result["error"]) || !$result["error"]) { // No error return by rsync command
-                    $this->logger->info("Qemu Rsync ".$local_file." finished", InstanceLogMessage::SCOPE_PRIVATE, [
-                        'instance' => $local_file,
-                        "uuid"=>    $local_file
-                    ]);
-
-                    $result=array("state" => InstanceStateMessage::STATE_OS_COPIED,
-                    "uuid" => $os_to_copy["os_imagename"],
-                    "error" => false,
-                    "message" => "OK",
-                    "options" => [ "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                'worker_dest_ip' => $os_to_copy["Worker_Dest_IP"]
-                                ]
-                    );
-                }
-                break;
-            
-            case "lxc":
-                /* Sur le worker source qui vient de recevoir l'ordre de copy sur un autre
-                ssh remotelabz-worker@$deviceInstance["worker_dest"] "sudo lxc-create -n '$deviceInstance['os_imagename']' -t none"
-                scp -r "/var/lib/lxc/".$deviceInstance["os_imagename"] remotelabz-worker@$deviceInstance["worker_dest"]:"/var/lib/lxc/".$deviceInstance["os_imagename"]
-                */
-
-                $connection=$this->sshService->connect($os_to_copy["Worker_Dest_IP"],"22",$ssh_user,$ssh_password,$publicKeyFile,$privateKeyFile);
-
-                $result_lxc=$this->Destroy_Remote_LXC($connection,$os_to_copy["Worker_Dest_IP"],$os_to_copy['os_imagename']);
-                              
-                if ($result_lxc["error"]) {
-                    $this->logger->error("Error in remote LXC destroy ! ", InstanceLogMessage::SCOPE_PUBLIC, [   
-                        'instance' => $deviceInstance['os_imagename'],
-                        "uuid"=>$os_to_copy['os_imagename'],
-                        "options" => [ "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                        "error" => $result_lxc["message"],
-                                        "worker_dest_ip" => $deviceInstance["Worker_Dest_IP"]
-                                    ]
-                        ]);
-                    
-                    $result=array("state" => InstanceStateMessage::STATE_ERROR,
-                                    "uuid"=>$os_to_copy['os_imagename'],
-                                    "options" => [
-                                        "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                        "error" => $result_lxc["message"],
-                                        "worker_dest_ip" => $os_to_copy["Worker_Dest_IP"]
-                                    ]
-                            );
-                ssh2_disconnect($connection);
-                }
-                else {
-                    /*$this->logger->info("Remote LXC destroy is successfull of OS ".$os_to_copy['os_imagename']." to Worker ".$os_to_copy["Worker_Dest_IP"], InstanceLogMessage::SCOPE_PUBLIC, [   
-                        'instance' => $os_to_copy['os_imagename'],
-                        "options" => [ "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                        "worker_dest_ip" => $os_to_copy["Worker_Dest_IP"]
-                                    ]
-                      ]);   
-                    */
-                    $result_lxc=$this->Create_Remote_LXC($connection,$os_to_copy["Worker_Dest_IP"],$os_to_copy['os_imagename'],$ssh_user,$privateKeyFile);               
-
-                    if ($result_lxc["error"]) {
-                        $this->logger->error("Error in remote LXC creation ! ", InstanceLogMessage::SCOPE_PUBLIC, [   
-                            'instance' => $os_to_copy['os_imagename'],
-                            "options" => [ "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                            "error" => $result_lxc["message"],
-                                            "worker_dest_ip" => $os_to_copy["Worker_Dest_IP"]
-                                        ]
-                        ]);
-                        
-                        $result=array("state" => InstanceStateMessage::STATE_ERROR,
-                                    "uuid"=>$os_to_copy['os_imagename'],
-                                    "options" => [ "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                        "error" => $result_lxc["message"],
-                                        'worker_dest_ip' => $os_to_copy["Worker_Dest_IP"]
-                                                ]
-                                    );
-                    ssh2_disconnect($connection);
-                    }
-                    else 
-                    {   $this->logger->info("Remote LXC creation successfull of OS ".$os_to_copy['os_imagename']." to Worker ".$os_to_copy["Worker_Dest_IP"], InstanceLogMessage::SCOPE_PUBLIC, [   
-                                            'instance' => $os_to_copy['os_imagename'],
-                                            "options" => [ "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                                            "worker_dest_ip" => $os_to_copy["Worker_Dest_IP"]
-                                                        ]
-                                          ]);                        
-                        
-                        $result=array("state" => InstanceStateMessage::STATE_OS_COPIED,
-                                    "uuid"=>$os_to_copy['os_imagename'],
-                                    "options" => [ "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                                'worker_dest_ip' => $os_to_copy["Worker_Dest_IP"]
-                                                ]
-                                    );
-                    }
-                }
-            break;
-            default:
-                //$this->logger->error("Copy process in error, unknow hypervisor: ".$deviceInstance["hypervisor"],InstanceLogMessage::SCOPE_PRIVATE);
-                $result=array("state" => InstanceStateMessage::STATE_ERROR,
-                                        "uuid"=>"",
-                                        "options" => [ "state" =>InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                            "error" => "unknow hypervisor"
-                                        ]
-                            );
+        if (!is_array($os_to_copy)) {
+            $os_to_copy = [];
         }
-        $this->logger->debug("[InstanceManager:copy2worker]::Return value at end of this function:", InstanceLogMessage::SCOPE_PRIVATE,$result);
+
+        $destIp = (string) ($os_to_copy["Worker_Dest_IP"] ?? "");
+        $name   = (string) ($os_to_copy["os_imagename"] ?? "");
+        $kind   = strtolower((string) ($os_to_copy["file_type"] ?? $os_to_copy["hypervisor"] ?? ""));
+
+        $referenceId = $os_to_copy["reference_id"] ?? null;
+        $revision    = $os_to_copy["revision"] ?? null;
+
+        $this->logger->debug("[InstanceManager:copy2worker]::Enter in copy2worker process: " . $descriptor, InstanceLogMessage::SCOPE_PRIVATE);
+        $this->logger->info("Receive request to copy " . $kind . " file " . $name . " to worker: " . $destIp, InstanceLogMessage::SCOPE_PRIVATE, [
+            'instance' => $name,
+            "uuid" => $name,
+            "options" => [
+                "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
+                "worker_dest_ip" => $destIp
+            ]
+        ]);
+
+        // Common ack options (echoed back in every InstanceStateMessage)
+        $fileType = match ($kind) {
+            "iso" => "iso",
+            "lxc" => "lxc",
+            "qemu", "image" => "image",
+            default => null,
+        };
+        $baseOptions = [
+            "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
+            "worker_dest_ip" => $destIp,
+        ];
+        if ($fileType !== null) {
+            $baseOptions["file_type"] = $fileType;
+        }
+        if ($name !== "") {
+            $baseOptions["filename"] = $name;
+        }
+        if ($referenceId !== null) {
+            $baseOptions["reference_id"] = $referenceId;
+        }
+        if ($revision !== null) {
+            $baseOptions["revision"] = $revision;
+        }
+
+        $errorResult = function (string $message) use ($baseOptions, $name) {
+            $this->logger->error("[InstanceManager:copy2worker]::{$message}", InstanceLogMessage::SCOPE_PRIVATE, [
+                'instance' => $name,
+                'worker_dest_ip' => $baseOptions['worker_dest_ip'],
+            ]);
+            return [
+                "state" => InstanceStateMessage::STATE_ERROR,
+                "uuid" => $name,
+                "error" => true,
+                "message" => $message,
+                "options" => $baseOptions + ["error" => $message],
+            ];
+        };
+
+        // Input validation : a bad name or address must never reach a shell command
+        if (filter_var($destIp, FILTER_VALIDATE_IP) === false) {
+            return $errorResult("invalid Worker_Dest_IP");
+        }
+
+        $result = null;
+        switch (true) {
+            case in_array($kind, ["qemu", "image"], true):
+                if (!$this->isValidReferenceName($name, ['qcow2', 'img', 'raw', 'ova'])) {
+                    return $errorResult("invalid os_imagename");
+                }
+                $result = $this->copy2worker_file($os_to_copy, $baseOptions, "image");
+                break;
+
+            case $kind === "iso":
+                if (!$this->isValidReferenceName($name, ['iso'])) {
+                    return $errorResult("invalid os_imagename");
+                }
+                $result = $this->copy2worker_file($os_to_copy, $baseOptions, "iso");
+                break;
+
+            case $kind === "lxc":
+                if (!$this->isLxcTemplateName($name)) {
+                    return $errorResult("invalid LXC template name");
+                }
+                $result = $this->copy2worker_lxc($os_to_copy, $baseOptions);
+                break;
+
+            default:
+                $this->logger->error("Copy process in error, unknown kind: " . $kind, InstanceLogMessage::SCOPE_PRIVATE, [
+                    'instance' => $name,
+                    'worker_dest_ip' => $destIp,
+                ]);
+                $result = [
+                    "state" => InstanceStateMessage::STATE_ERROR,
+                    "uuid" => $name,
+                    "error" => true,
+                    "message" => "unknow hypervisor",
+                    "options" => $baseOptions + ["error" => "unknow hypervisor"],
+                ];
+                break;
+        }
+
+        $this->logger->debug("[InstanceManager:copy2worker]::Return value at end of this function:", InstanceLogMessage::SCOPE_PRIVATE, $result);
 
         return $result;
+    }
+
+    /**
+     * Replicate a QEMU image or an ISO to another worker with an atomic copy:
+     * the file is rsync'd to "<name>.part" on the destination, its size is
+     * verified, and only then it is renamed to its final name (the .part is
+     * never listed by /os, so an interrupted copy is not seen as present).
+     *
+     * Idempotent: a destination file already present with the same size is
+     * left untouched.
+     *
+     * @param array  $os_to_copy  Decoded descriptor
+     * @param array  $baseOptions Common ack options built by copy2worker()
+     * @param string $kind        "image" or "iso"
+     */
+    private function copy2worker_file(array $os_to_copy, array $baseOptions, string $kind): array
+    {
+        $name   = (string) $os_to_copy["os_imagename"];
+        $destIp = (string) $os_to_copy["Worker_Dest_IP"];
+        $state  = $kind === "iso" ? InstanceStateMessage::STATE_ISO_COPIED : InstanceStateMessage::STATE_OS_COPIED;
+
+        $ssh_user       = $this->getParameter('app.ssh.worker.user');
+        $privateKeyFile = $this->getParameter('app.ssh.worker.privatekey');
+        $start          = microtime(true);
+
+        $dirName    = $kind === "iso" ? "iso" : "images";
+        $local_file = $this->kernel->getProjectDir() . "/{$dirName}/" . $name;
+
+        // The source file must exist on this worker (it is the seed of the copy)
+        if (!is_file($local_file)) {
+            $message = "source file {$local_file} does not exist on this worker, cannot copy to {$destIp}";
+            $this->logger->error("[InstanceManager:copy2worker_file]::{$message}", InstanceLogMessage::SCOPE_PRIVATE, [
+                'instance' => $name,
+                'worker_dest_ip' => $destIp,
+            ]);
+            return [
+                "state" => InstanceStateMessage::STATE_ERROR,
+                "uuid" => $name,
+                "error" => true,
+                "message" => $message,
+                "options" => $baseOptions + ["error" => $message],
+            ];
+        }
+        $localSize = filesize($local_file);
+
+        // One concurrent copy per (destination, file)
+        $lockDir = $this->install_directory . '/var/run/copy2worker';
+        (new Filesystem())->mkdir($lockDir);
+        $lockHandle = fopen($lockDir . '/' . md5($destIp . '/' . $name) . '.lock', 'c');
+        if ($lockHandle === false || !flock($lockHandle, LOCK_EX | LOCK_NB)) {
+            if (is_resource($lockHandle)) {
+                fclose($lockHandle);
+            }
+            $message = "another copy of {$name} to {$destIp} is already in progress";
+            $this->logger->warning("[InstanceManager:copy2worker_file]::{$message}", InstanceLogMessage::SCOPE_PRIVATE, [
+                'instance' => $name,
+                'worker_dest_ip' => $destIp,
+            ]);
+            return [
+                "state" => InstanceStateMessage::STATE_ERROR,
+                "uuid" => $name,
+                "error" => true,
+                "message" => $message,
+                "options" => $baseOptions + ["error" => $message],
+            ];
+        }
+
+        try {
+            // Standard install: the same absolute path on every worker
+            $remotePath = $local_file;
+            $remoteDir  = dirname($remotePath);
+
+            // Idempotency: same size already present on the destination → nothing to do
+            $res = $this->remoteSh($ssh_user, $destIp, $privateKeyFile, 'stat -c %s ' . escapeshellarg($remotePath) . ' 2>/dev/null');
+            if ($res['success'] && (int) trim($res['output']) === $localSize) {
+                $this->logger->info("File {$name} already present with the same size on {$destIp}, nothing to copy.", InstanceLogMessage::SCOPE_PRIVATE, [
+                    'instance' => $name,
+                    'worker_dest_ip' => $destIp,
+                    'size' => $localSize,
+                ]);
+                return [
+                    "state" => $state,
+                    "uuid" => $name,
+                    "error" => false,
+                    "message" => "already present",
+                    "options" => $baseOptions + ["size" => $localSize],
+                ];
+            }
+
+            // Destination free-space check (best effort: a check failure is not fatal)
+            $res = $this->remoteSh($ssh_user, $destIp, $privateKeyFile, 'df -P --output=avail -B1 ' . escapeshellarg($remoteDir) . ' 2>/dev/null | tail -n 1');
+            if ($res['success'] && (int) trim($res['output']) < $localSize) {
+                $message = "not enough free space on {$destIp} (needed: {$localSize} bytes, available: " . trim($res['output']) . " bytes)";
+                $this->logger->error("[InstanceManager:copy2worker_file]::{$message}", InstanceLogMessage::SCOPE_PRIVATE, [
+                    'instance' => $name,
+                    'worker_dest_ip' => $destIp,
+                ]);
+                return [
+                    "state" => InstanceStateMessage::STATE_ERROR,
+                    "uuid" => $name,
+                    "error" => true,
+                    "message" => $message,
+                    "options" => $baseOptions + ["error" => $message],
+                ];
+            }
+
+            // rsync to <name>.part (--partial keeps an interrupted transfer resumable)
+            $this->logger->info("Send {$local_file} file via rsync to {$destIp}:{$remotePath}.part", InstanceLogMessage::SCOPE_PRIVATE, [
+                'instance' => $name,
+                'uuid' => $name,
+                'worker_dest_ip' => $destIp,
+            ]);
+
+            $ssh_options = '-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes';
+            $command = sprintf(
+                'sudo rsync -az --partial -e "ssh -i %s %s" %s %s:%s',
+                escapeshellarg($privateKeyFile),
+                $ssh_options,
+                escapeshellarg($local_file),
+                escapeshellarg($ssh_user . '@' . $destIp),
+                escapeshellarg($remotePath . '.part')
+            );
+
+            // Long timeout by default, overridable through the descriptor
+            $timeout = isset($os_to_copy['timeout']) ? max(60, (int) $os_to_copy['timeout']) : 3600;
+            $process = Process::fromShellCommandline($command);
+            $process->setTimeout($timeout);
+            try {
+                $process->run(function ($type, $buffer) use ($name, $kind) {
+                    $this->logger->debug("[InstanceManager:copy2worker_file]::{$kind} RSYNC: " . $buffer, InstanceLogMessage::SCOPE_PRIVATE, [
+                        'instance' => $name,
+                    ]);
+                });
+                if (!$process->isSuccessful()) {
+                    throw new ProcessFailedException($process);
+                }
+            } catch (ProcessTimedOutException $exception) {
+                $message = "copy of {$name} to {$destIp} timed out after {$timeout}s";
+                $this->logger->error("[InstanceManager:copy2worker_file]::{$message}", InstanceLogMessage::SCOPE_PRIVATE, [
+                    'instance' => $name,
+                    'worker_dest_ip' => $destIp,
+                ]);
+                return [
+                    "state" => InstanceStateMessage::STATE_ERROR,
+                    "uuid" => $name,
+                    "error" => true,
+                    "message" => $message,
+                    "options" => $baseOptions + ["error" => $message],
+                ];
+            } catch (ProcessFailedException $exception) {
+                $message = trim($exception->getProcess()->getOutput() . $exception->getProcess()->getErrorOutput());
+                $this->logger->error("Error in remote {$kind} file copy to {$destIp} ! ", InstanceLogMessage::SCOPE_PRIVATE, [
+                    'instance' => $name,
+                    'worker_dest_ip' => $destIp,
+                    'error' => $message,
+                ]);
+                return [
+                    "state" => InstanceStateMessage::STATE_ERROR,
+                    "uuid" => $name,
+                    "error" => true,
+                    "message" => $message,
+                    "options" => $baseOptions + ["error" => $message],
+                ];
+            }
+
+            // Verify the size of the .part on the destination before publishing it
+            $res = $this->remoteSh($ssh_user, $destIp, $privateKeyFile, 'stat -c %s ' . escapeshellarg($remotePath . '.part') . ' 2>/dev/null');
+            if (!$res['success'] || (int) trim($res['output']) !== $localSize) {
+                $message = "size mismatch after the copy of {$name} to {$destIp} (expected {$localSize} bytes, got " . trim($res['output']) . ")";
+                $this->logger->error("[InstanceManager:copy2worker_file]::{$message}", InstanceLogMessage::SCOPE_PRIVATE, [
+                    'instance' => $name,
+                    'worker_dest_ip' => $destIp,
+                ]);
+                return [
+                    "state" => InstanceStateMessage::STATE_ERROR,
+                    "uuid" => $name,
+                    "error" => true,
+                    "message" => $message,
+                    "options" => $baseOptions + ["error" => $message],
+                ];
+            }
+
+            // Atomic publication: rename .part → final name (same filesystem)
+            $res = $this->remoteSh($ssh_user, $destIp, $privateKeyFile, 'mv ' . escapeshellarg($remotePath . '.part') . ' ' . escapeshellarg($remotePath));
+            if (!$res['success']) {
+                $message = "could not publish {$name} on {$destIp}: " . $res['output'];
+                $this->logger->error("[InstanceManager:copy2worker_file]::{$message}", InstanceLogMessage::SCOPE_PRIVATE, [
+                    'instance' => $name,
+                    'worker_dest_ip' => $destIp,
+                ]);
+                return [
+                    "state" => InstanceStateMessage::STATE_ERROR,
+                    "uuid" => $name,
+                    "error" => true,
+                    "message" => $message,
+                    "options" => $baseOptions + ["error" => $message],
+                ];
+            }
+
+            $this->logger->info("{$kind} file {$name} copied to {$destIp}", InstanceLogMessage::SCOPE_PRIVATE, [
+                'instance' => $name,
+                'worker_dest_ip' => $destIp,
+                'size' => $localSize,
+                'elapsed_s' => round(microtime(true) - $start, 2),
+            ]);
+
+            return [
+                "state" => $state,
+                "uuid" => $name,
+                "error" => false,
+                "message" => "OK",
+                "options" => $baseOptions + ["size" => $localSize],
+            ];
+        } finally {
+            flock($lockHandle, LOCK_UN);
+            fclose($lockHandle);
+        }
+    }
+
+    /**
+     * Replicate an LXC base template to another worker (tar + rsync + SSH).
+     *
+     * Idempotent: a template already present on the destination is left
+     * untouched (no useless destroy/recreate).
+     *
+     * @param array $os_to_copy  Decoded descriptor
+     * @param array $baseOptions Common ack options built by copy2worker()
+     */
+    private function copy2worker_lxc(array $os_to_copy, array $baseOptions): array
+    {
+        $name   = (string) $os_to_copy["os_imagename"];
+        $destIp = (string) $os_to_copy["Worker_Dest_IP"];
+
+        $ssh_user       = $this->getParameter('app.ssh.worker.user');
+        $ssh_password   = $this->getParameter('app.ssh.worker.passwd');
+        $publicKeyFile  = $this->getParameter('app.ssh.worker.publickey');
+        $privateKeyFile = $this->getParameter('app.ssh.worker.privatekey');
+        $start          = microtime(true);
+
+        // The template must exist locally (it is the seed of the copy)
+        if (!is_dir('/var/lib/lxc/' . $name)) {
+            $message = "source LXC template {$name} does not exist on this worker, cannot copy to {$destIp}";
+            $this->logger->error("[InstanceManager:copy2worker_lxc]::{$message}", InstanceLogMessage::SCOPE_PRIVATE, [
+                'instance' => $name,
+                'worker_dest_ip' => $destIp,
+            ]);
+            return [
+                "state" => InstanceStateMessage::STATE_ERROR,
+                "uuid" => $name,
+                "error" => true,
+                "message" => $message,
+                "options" => $baseOptions + ["error" => $message],
+            ];
+        }
+
+        // Free-space check on this worker (best effort): the tarball of the
+        // template is written locally before being rsync'd.
+        $du   = trim((string) shell_exec('sudo du -sb /var/lib/lxc/' . escapeshellarg($name) . ' 2>/dev/null | cut -f1'));
+        $free = trim((string) shell_exec('df -P --output=avail -B1 /var/lib/lxc 2>/dev/null | tail -n 1'));
+        if ($du !== '' && $free !== '' && (int) $free < (int) $du) {
+            $message = "not enough free space on this worker to pack the LXC template {$name} (needed: {$du} bytes, available: {$free} bytes)";
+            $this->logger->error("[InstanceManager:copy2worker_lxc]::{$message}", InstanceLogMessage::SCOPE_PRIVATE, [
+                'instance' => $name,
+                'worker_dest_ip' => $destIp,
+            ]);
+            return [
+                "state" => InstanceStateMessage::STATE_ERROR,
+                "uuid" => $name,
+                "error" => true,
+                "message" => $message,
+                "options" => $baseOptions + ["error" => $message],
+            ];
+        }
+
+        try {
+            $connection = $this->sshService->connect($destIp, "22", $ssh_user, $ssh_password, $publicKeyFile, $privateKeyFile);
+        } catch (\Throwable $e) {
+            $message = "cannot connect to {$destIp}: " . $e->getMessage();
+            $this->logger->error("[InstanceManager:copy2worker_lxc]::{$message}", InstanceLogMessage::SCOPE_PRIVATE, [
+                'instance' => $name,
+                'worker_dest_ip' => $destIp,
+            ]);
+            return [
+                "state" => InstanceStateMessage::STATE_ERROR,
+                "uuid" => $name,
+                "error" => true,
+                "message" => $message,
+                "options" => $baseOptions + ["error" => $message],
+            ];
+        }
+
+        try {
+            // Idempotency: the template is already on the destination
+            $res = $this->remoteExec($connection, 'sudo lxc-ls --fast 2>/dev/null');
+            if ($res['success'] && in_array($name, array_map('trim', explode("\n", $res['output'])), true)) {
+                $this->logger->info("LXC template {$name} already present on {$destIp}, nothing to copy.", InstanceLogMessage::SCOPE_PRIVATE, [
+                    'instance' => $name,
+                    'worker_dest_ip' => $destIp,
+                ]);
+                return [
+                    "state" => InstanceStateMessage::STATE_OS_COPIED,
+                    "uuid" => $name,
+                    "error" => false,
+                    "message" => "already present",
+                    "options" => $baseOptions,
+                ];
+            }
+
+            $result_lxc = $this->Destroy_Remote_LXC($connection, $destIp, $name);
+            if ($result_lxc["error"]) {
+                $this->logger->error("Error in remote LXC destroy ! ", InstanceLogMessage::SCOPE_PRIVATE, [
+                    'instance' => $name,
+                    "uuid" => $name,
+                    "options" => [
+                        "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
+                        "error" => $result_lxc["message"],
+                        "worker_dest_ip" => $destIp
+                    ]
+                ]);
+                return [
+                    "state" => InstanceStateMessage::STATE_ERROR,
+                    "uuid" => $name,
+                    "error" => true,
+                    "message" => $result_lxc["message"],
+                    "options" => $baseOptions + ["error" => $result_lxc["message"]],
+                ];
+            }
+
+            $result_lxc = $this->Create_Remote_LXC($connection, $destIp, $name, $ssh_user, $privateKeyFile);
+            if ($result_lxc["error"]) {
+                $this->logger->error("Error in remote LXC creation ! ", InstanceLogMessage::SCOPE_PRIVATE, [
+                    'instance' => $name,
+                    "options" => [
+                        "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
+                        "error" => $result_lxc["message"],
+                        "worker_dest_ip" => $destIp
+                    ]
+                ]);
+                return [
+                    "state" => InstanceStateMessage::STATE_ERROR,
+                    "uuid" => $name,
+                    "error" => true,
+                    "message" => $result_lxc["message"],
+                    "options" => $baseOptions + ["error" => $result_lxc["message"]],
+                ];
+            }
+
+            $this->logger->info("Remote LXC creation successfull of OS " . $name . " to Worker " . $destIp, InstanceLogMessage::SCOPE_PRIVATE, [
+                'instance' => $name,
+                "elapsed_s" => round(microtime(true) - $start, 2),
+                "options" => [
+                    "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
+                    "worker_dest_ip" => $destIp
+                ]
+            ]);
+
+            return [
+                "state" => InstanceStateMessage::STATE_OS_COPIED,
+                "uuid" => $name,
+                "error" => false,
+                "message" => "OK",
+                "options" => $baseOptions,
+            ];
+        } finally {
+            ssh2_disconnect($connection);
+        }
     }
 
     /**
@@ -4613,11 +5082,21 @@ private function lxc_is_running(string $lxc_name): bool
     public function copyFromFront(string $descriptor): array
     {
         $message_array = json_decode($descriptor, true, 4096, JSON_OBJECT_AS_ARRAY);
+        if (!is_array($message_array)) {
+            $message_array = [];
+        }
 
-        $filename = $message_array["filename"] ?? "";
-        $workerIp = $message_array["worker_ip"] ?? $this->front_ip;
-        $userId   = $message_array["user_id"] ?? null;
-        $fileType = strtolower($message_array["file_type"] ?? "image"); // "image", "iso", etc.
+        $filename       = (string) ($message_array["filename"] ?? "");
+        $workerIp       = $message_array["worker_ip"] ?? $this->front_ip;
+        $userId         = $message_array["user_id"] ?? null;
+        $fileType       = strtolower((string) ($message_array["file_type"] ?? "image"));
+        // Optional keys added by the new front (ignored when absent): the
+        // worker echoes them back in the ack so the front can match the
+        // worker_file line by reference_id/revision.
+        $referenceId    = $message_array["reference_id"] ?? null;
+        $revision       = $message_array["revision"] ?? null;
+        $expectedSize   = isset($message_array["expected_size"]) ? (int) $message_array["expected_size"] : null;
+        $expectedSha256 = isset($message_array["sha256"]) && $message_array["sha256"] !== "" ? (string) $message_array["sha256"] : null;
 
         $this->logger->debug(
             "[InstanceManager:copyFromFront]::Copy process from front: " . $descriptor,
@@ -4639,37 +5118,59 @@ private function lxc_is_running(string $lxc_name): bool
             ]
         );
 
-        // The file is pulled over HTTP(S) from the front web server, exactly
-        // like the images and ISOs downloaded at device start. The previous
-        // implementation opened an SSH connection from the worker to the front
-        // (ssh2_scp_recv); when that channel was unavailable, SshService::connect()
-        // threw a plain \Exception that was not caught below, so the error
-        // bubbled up to InstanceActionMessageHandler and the returned state
-        // message lost both its uuid (empty) and its user_id.
-        $filesystem = new Filesystem();
+        // Common ack options, echoed back in the answer (success or error):
+        // the front must always get a message, with enough keys to locate
+        // the worker_file line.
+        $baseOptions = [
+            "state" => InstanceActionMessage::ACTION_COPYFROMFRONT,
+            'worker_ip' => $workerIp,
+            'user_id' => $userId,
+            'file_type' => $fileType,
+            'filename' => $filename,
+        ];
+        if ($referenceId !== null) {
+            $baseOptions["reference_id"] = $referenceId;
+        }
+        if ($revision !== null) {
+            $baseOptions["revision"] = $revision;
+        }
 
-        try {
-            if ($fileType === "iso") {
-                $local_file = $this->kernel->getProjectDir() . "/iso/" . $filename;
-                $filesystem->mkdir(dirname($local_file));
-                // download_iso() builds https://{front}/uploads/iso/{filename},
-                // resumes partial downloads and throws on failure.
-                $this->download_iso($filename, $filename, $local_file);
-            } else {
-                $local_file = $this->kernel->getProjectDir() . "/images/" . $filename;
-                $filesystem->mkdir(dirname($local_file));
-                // download_http_image() builds https://{front}/uploads/images/{filename}
-                // and returns false when the download failed.
-                if (!$this->download_http_image($filename, $filename, "images")) {
-                    throw new ErrorException('Failed to retrieve file from front server');
-                }
-            }
-
-            $this->logger->debug(
-                "[InstanceManager:copyFromFront]::Copying from front " . $this->front_ip .
-                " to " . $local_file,
-                InstanceLogMessage::SCOPE_PRIVATE
+        $errorResult = function (string $message) use ($baseOptions, $filename) {
+            $this->logger->error(
+                "Failed to copy file from front: " . $message,
+                InstanceLogMessage::SCOPE_PUBLIC,
+                [
+                    'instance' => $filename,
+                ]
             );
+            return [
+                "state" => InstanceStateMessage::STATE_ERROR,
+                "uuid" => $filename,
+                "error" => true,
+                "message" => $message,
+                "options" => $baseOptions + ["error" => $message],
+            ];
+        };
+
+        // Input validation : a bad name must never reach a shell command or a path
+        if (!in_array($fileType, ["image", "iso"], true)) {
+            return $errorResult("invalid file_type: {$fileType}");
+        }
+        $allowedExtensions = $fileType === "iso" ? ['iso'] : ['qcow2', 'img', 'raw', 'ova'];
+        if (!$this->isValidReferenceName($filename, $allowedExtensions)) {
+            return $errorResult("invalid filename: {$filename}");
+        }
+
+        // The file is pulled over HTTP(S) from the front web server, exactly
+        // like the images and ISOs downloaded at device start. The download is
+        // streamed to "<name>.part" (never held in PHP memory), resumed with
+        // HTTP Range, verified (size/hash) and atomically renamed.
+        try {
+            $dirName   = $fileType === "iso" ? "iso" : "images";
+            $local_file = $this->kernel->getProjectDir() . "/{$dirName}/" . $filename;
+            $url        = "https://" . $this->front_ip . "/uploads/" . $dirName . "/" . $filename;
+
+            $info = $this->download_file_streaming($url, $local_file, $expectedSize, $expectedSha256, $filename);
 
             $this->logger->info(
                 "File successfully copied from front to worker",
@@ -4680,44 +5181,27 @@ private function lxc_is_running(string $lxc_name): bool
                 ]
             );
 
+            $options = $baseOptions + [
+                'local_path' => $local_file,
+                'size' => $info['size'],
+            ];
+            if ($info['sha256'] !== null) {
+                $options['sha256'] = $info['sha256'];
+            }
+
             $result = [
                 "state" => InstanceStateMessage::STATE_FILE_COPIED,
                 "uuid" => $filename,
                 "error" => false,
                 "message" => "File copied successfully",
-                "options" => [
-                    "state" => InstanceActionMessage::ACTION_COPYFROMFRONT,
-                    'worker_ip' => $workerIp,
-                    'user_id' => $userId,
-                    'local_path' => $local_file
-                ]
+                "options" => $options,
             ];
 
         } catch (\Throwable $e) {
-            // Catch every throwable (not only ErrorException) so the state
-            // message always carries the file name and the initiating user,
-            // instead of falling back to the empty uuid of the action message.
-            $this->logger->error(
-                "Failed to copy file from front",
-                InstanceLogMessage::SCOPE_PUBLIC,
-                [
-                    'error' => $e->getMessage(),
-                    'instance' => $filename
-                ]
-            );
-
-            $result = [
-                "state" => InstanceStateMessage::STATE_ERROR,
-                "uuid" => $filename,
-                "error" => true,
-                "message" => $e->getMessage(),
-                "options" => [
-                    "state" => InstanceActionMessage::ACTION_COPYFROMFRONT,
-                    'worker_ip' => $workerIp,
-                    'user_id' => $userId,
-                    'error' => $e->getMessage()
-                ]
-            ];
+            // Catch every throwable so the state message always carries the
+            // file name and the initiating user, instead of falling back to
+            // the empty uuid of the action message.
+            $result = $errorResult($e->getMessage());
         }
 
         $this->logger->debug(
@@ -4737,23 +5221,33 @@ private function lxc_is_running(string $lxc_name): bool
      * @throws ProcessFailedException When a process failed to run.
      */
     public function Destroy_Remote_LXC($connection,$Worker_Dest_IP,$os_imagename) {
-        $result="";
-        $result_destroy=array();
-        $message="";
+        $options = [
+            "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
+            'worker_dest_ip' => $Worker_Dest_IP
+        ];
 
-        $cmd="sudo /usr/bin/lxc-destroy -f -n ".$os_imagename;
-        $result=$this->executeRemoteCommand($connection, $cmd);
+        // Idempotent: nothing to do when the container is already gone
+        $res = $this->remoteExec($connection, 'sudo lxc-ls --fast 2>/dev/null');
+        $containers = $res['success'] ? array_filter(array_map('trim', explode("\n", $res['output']))) : [];
+        if (!in_array($os_imagename, $containers, true)) {
+            $this->logger->debug("LXC container " . $os_imagename . " already absent on " . $Worker_Dest_IP, InstanceLogMessage::SCOPE_PRIVATE, [
+                'instance' => $os_imagename,
+                "options" => $options
+            ]);
+            return array("state" => InstanceStateMessage::STATE_OS_DELETED,
+                "uuid" => $os_imagename,
+                'error' => false,
+                "options" => $options
+                );
+        }
 
-       /* $this->logger->info("Destroy a remote LXC container ".$os_imagename." on ".$Worker_Dest_IP, InstanceLogMessage::SCOPE_PRIVATE, [
+        $this->logger->info("Destroy a remote LXC container " . $os_imagename . " on " . $Worker_Dest_IP, InstanceLogMessage::SCOPE_PRIVATE, [
             'instance' => $os_imagename
         ]);
-        $this->logger->debug("Destroy a remote LXC container", InstanceLogMessage::SCOPE_PRIVATE, [
-            "command" => implode(' ',$command),
-            'instance' => $os_imagename
-        ]);
-        */
-        if ($result) {       
-            $message=$exception->getMessage();
+
+        $res = $this->remoteExec($connection, 'sudo /usr/bin/lxc-destroy -f -n ' . escapeshellarg($os_imagename));
+        if (!$res['success']) {
+            $message = $res['output'] !== '' ? $res['output'] : 'lxc-destroy failed';
             $this->logger->error("Error in remote LXC container destruction ! ", InstanceLogMessage::SCOPE_PUBLIC, [
                 'instance' => $os_imagename,
                 "options" => [
@@ -4763,22 +5257,27 @@ private function lxc_is_running(string $lxc_name): bool
                             ]
                     ]);
 
-            $result_destroy=array("state" => InstanceStateMessage::STATE_OS_COPIED,
-                                    "uuid"=>$os_imagename,
-                                    'error' => true,
-                                    "options" => [ "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                                'worker_dest_ip' => $Worker_Dest_IP
-                                                ]
-                        );
-        } else 
-            $result_destroy=array("state" => InstanceStateMessage::STATE_OS_COPIED,
-                "uuid"=>$os_imagename,
-                'error' => false,
-                "options" => [ "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                            'worker_dest_ip' => $Worker_Dest_IP
+            return array("state" => InstanceStateMessage::STATE_ERROR,
+                            "uuid" => $os_imagename,
+                            'error' => true,
+                            "message" => $message,
+                            "options" => [
+                                "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
+                                'worker_dest_ip' => $Worker_Dest_IP,
+                                'error' => $message
                             ]
-                );  
-        return $result_destroy;
+                        );
+        }
+
+        $this->logger->debug("LXC container " . $os_imagename . " destroyed on " . $Worker_Dest_IP, InstanceLogMessage::SCOPE_PRIVATE, [
+            'instance' => $os_imagename
+        ]);
+
+        return array("state" => InstanceStateMessage::STATE_OS_DELETED,
+            "uuid" => $os_imagename,
+            'error' => false,
+            "options" => $options
+            );
     }
 
    /**
@@ -4790,152 +5289,152 @@ private function lxc_is_running(string $lxc_name): bool
      * @throws ProcessFailedException When a process failed to run.
      */
     public function Create_Remote_LXC($connection,$Worker_Dest_IP,$os_imagename,$ssh_user,$privateKeyFile) {
-        $result="";
-        $result_creation=array();
-        $message="";
+        $options = [
+            "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
+            'worker_dest_ip' => $Worker_Dest_IP
+        ];
 
-            $cmd="sudo /usr/bin/lxc-create -n ".$os_imagename." -t none";
-            $result=$this->executeRemoteCommand($connection, $cmd);
-        
-            $cmd="sudo chown root:remotelabz-worker /var/lib/lxc/".$os_imagename." -R";
-            $result=$this->executeRemoteCommand($connection, $cmd);
-
-            $command = [
-                'tar','czf',"/var/lib/lxc/".$os_imagename.".tgz","-C","/var/lib/lxc/",$os_imagename
-            ];
-            
-            $this->logger->debug("[InstanceManager:Create_Remote_LXC]::Creating LXC container backup.", InstanceLogMessage::SCOPE_PRIVATE, [
-                "command" => implode(' ',$command)
+        $fail = function (string $message) use ($os_imagename, $options, $connection, $Worker_Dest_IP) {
+            $this->logger->error("Error in remote LXC container creation ! " . $message, InstanceLogMessage::SCOPE_PUBLIC, [
+                'instance' => $os_imagename,
+                'error' => true,
+                "options" => [
+                    "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
+                    'error' => $message,
+                    'worker_dest_ip' => $Worker_Dest_IP
+                ]
             ]);
-    
-            $process = new Process($command);
-            $process->setTimeout(600);
-            try {
-                $process->mustRun();
-            
-                $local_file="/var/lib/lxc/".$os_imagename.".tgz";
-                $remote_file=$local_file;
+            return [
+                "state" => InstanceStateMessage::STATE_ERROR,
+                "uuid" => $os_imagename,
+                "error" => true,
+                "message" => $message,
+                "options" => $options + ['error' => $message]
+            ];
+        };
 
-                try {
-                    $this->logger->info("Send ".$local_file." file via rsync to ".$Worker_Dest_IP.":".$remote_file, InstanceLogMessage::SCOPE_PRIVATE,
-                        [
-                            'instance' => $os_imagename,
-                            'uuid' => $os_imagename,
-                        ]);
+        // 1. Create an empty container on the destination
+        $res = $this->remoteExec($connection, 'sudo /usr/bin/lxc-create -n ' . escapeshellarg($os_imagename) . ' -t none');
+        if (!$res['success']) {
+            return $fail($res['output'] !== '' ? $res['output'] : 'lxc-create failed');
+        }
 
-                    $cible=$ssh_user."@".$Worker_Dest_IP;
-                    $ssh_options='-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes';
-                    $rsync_command=sprintf(
-                        'sudo rsync -az --partial -e "ssh -i %s %s" %s %s:%s',
-                        escapeshellarg($privateKeyFile),
-                        $ssh_options,
-                        escapeshellarg($local_file),
-                        escapeshellarg($cible),
-                        escapeshellarg($remote_file)
-                    );
-                    #$this->logger->debug("[InstanceManager:Create_Remote_LXC]::RSYNC cmd ".$rsync_command, InstanceLogMessage::SCOPE_PRIVATE);
-                    $rsync_process=Process::fromShellCommandline($rsync_command);
-                    $rsync_process->setTimeout(3600);
-                    $rsync_process->run(function ($type, $buffer) {
-                        $this->logger->debug("[InstanceManager:Create_Remote_LXC]::RSYNC: ".$buffer, InstanceLogMessage::SCOPE_PRIVATE);
-                    });
+        // The empty container has been created on the destination: any later
+        // failure must leave no partial container behind.
+        $cleanup = function () use ($connection, $Worker_Dest_IP, $os_imagename) {
+            $this->Destroy_Remote_LXC($connection, $Worker_Dest_IP, $os_imagename);
+        };
 
-                    $result="";
-                    if (!$rsync_process->isSuccessful()) {
-                        $result=$rsync_process->getOutput() . $rsync_process->getErrorOutput();
-                    }
+        $res = $this->remoteExec($connection, 'sudo chown root:remotelabz-worker ' . escapeshellarg("/var/lib/lxc/{$os_imagename}") . ' -R');
+        if (!$res['success']) {
+            $cleanup();
+            return $fail('chown of the new container failed: ' . $res['output']);
+        }
 
-                    if ($result) {       
-                        $message=$result;
-                        $this->logger->debug("[InstanceManager:Create_Remote_LXC]::Error in remote LXC container creation ! ");
+        // 2. Pack the template locally (array Process: no shell interpolation)
+        $tarFile = "/var/lib/lxc/{$os_imagename}.tgz";
+        $command = [
+            'tar', 'czf', $tarFile, '-C', '/var/lib/lxc/', $os_imagename
+        ];
 
-                        $this->logger->error("Error in remote LXC container creation ! ", InstanceLogMessage::SCOPE_PUBLIC, [
-                            'instance' => $os_imagename,
-                            'error' => true,
-                            "options" => [
-                                "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                'error' => $message,
-                                'worker_dest_ip' => $Worker_Dest_IP
-                            ]
-                        ]);
-                        $result_creation=array("state" => InstanceStateMessage::STATE_ERROR,
-                                                "uuid"=>$os_imagename,
-                                                "error" => true,
-                                                "message" => $message,
-                                                "options" => [ "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                                            'worker_dest_ip' => $Worker_Dest_IP,
-                                                            'error' => $message
-                                                            ]
-                                    );
-                        //The RSYNC failed but if we are in this function, a empty container has been created so we have to delete it.
-                        $this->Destroy_Remote_LXC($connection,$Worker_Dest_IP,$os_imagename);
+        $this->logger->debug("[InstanceManager:Create_Remote_LXC]::Creating LXC container backup.", InstanceLogMessage::SCOPE_PRIVATE, [
+            "command" => implode(' ', $command)
+        ]);
 
-                    } else {
-                        $this->logger->debug("[InstanceManager:Create_Remote_LXC]::Copy ".$local_file." finished", InstanceLogMessage::SCOPE_PRIVATE);
+        $process = new Process($command);
+        $process->setTimeout(600);
+        try {
+            $process->mustRun();
+        } catch (ProcessFailedException $exception) {
+            $this->logger->error("Failed LXC container backup creation", InstanceLogMessage::SCOPE_PUBLIC, [
+                'error' => $exception->getMessage(),
+                'instance' => $os_imagename
+            ]);
+            $cleanup();
+            return $fail('tar backup of the template failed: ' . $exception->getMessage());
+        }
 
-                        $cmd="sudo tar xzf ".$remote_file." -C /var/lib/lxc/";
-                        $this->logger->debug("[InstanceManager:Create_Remote_LXC]::Execute command ".$cmd, InstanceLogMessage::SCOPE_PRIVATE);
-                        $result=$this->executeRemoteCommand($connection, $cmd);
+        // 3. Send the archive to the destination
+        $this->logger->info("Send {$tarFile} file via rsync to {$Worker_Dest_IP}:{$tarFile}", InstanceLogMessage::SCOPE_PRIVATE, [
+            'instance' => $os_imagename,
+            'uuid' => $os_imagename,
+            'worker_dest_ip' => $Worker_Dest_IP,
+        ]);
 
-                        $cmd="rm ".$remote_file;
-                        $this->logger->debug("[InstanceManager:Create_Remote_LXC]::Execute command ".$cmd, InstanceLogMessage::SCOPE_PRIVATE);
-                        $result=$this->executeRemoteCommand($connection, $cmd);
-
-                        $MAC_ADDR=$this->macgen();
-                        $cmd="sed -e \"s/lxc.net.0.hwaddr = .*/lxc.net.0.hwaddr = ".$MAC_ADDR."/g\" /var/lib/lxc/".$os_imagename."/config > /var/lib/lxc/".$os_imagename."/config-new";
-                        $this->logger->debug("[InstanceManager:Create_Remote_LXC]::Execute command ".$cmd, InstanceLogMessage::SCOPE_PRIVATE);
-                        $result=$this->executeRemoteCommand($connection, $cmd);
-
-                        $cmd="mv /var/lib/lxc/".$os_imagename."/config-new /var/lib/lxc/".$os_imagename."/config";
-                        $this->logger->debug("[InstanceManager:Create_Remote_LXC]::Execute command ".$cmd, InstanceLogMessage::SCOPE_PRIVATE);
-                        $result=$this->executeRemoteCommand($connection, $cmd);
-                        
-
-                        $result_creation=array("state" => InstanceStateMessage::STATE_OS_COPIED,
-                                                "uuid"=>$os_imagename,
-                                                "error" => false,
-                                                "message" => $message,
-                                                "options" => [ "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                                            'worker_dest_ip' => $Worker_Dest_IP
-                                                            ]
-                                    );
-                    }
-                }
-                catch (ErrorException $exception){
-                    $this->logger->error("Failed RSYNC", InstanceLogMessage::SCOPE_PRIVATE, [
-                        'error' => $exception->getMessage(),
-                        'instance' => $os_imagename
-                    ]);
-                     $result_creation=array("state" => InstanceStateMessage::STATE_ERROR,
-                                        "uuid"=>$os_imagename,
-                                        "error" => true,
-                                        "message" => $exception->getMessage(),
-                                        "options" => [ "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                            "error" => $exception->getMessage(),
-                                            "worker_dest_ip" => $Worker_Dest_IP
-                                        ]
-                            );
-                }
-            }   catch (ProcessFailedException $exception) {
-                $error=true;
-                $this->logger->error("Failed LXC container backup creation", InstanceLogMessage::SCOPE_PUBLIC, [
-                    'error' => $exception->getMessage(),
-                    'instance' => $os_imagename
+        $ssh_options = '-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes';
+        $rsync_command = sprintf(
+            'sudo rsync -az --partial -e "ssh -i %s %s" %s %s:%s',
+            escapeshellarg($privateKeyFile),
+            $ssh_options,
+            escapeshellarg($tarFile),
+            escapeshellarg($ssh_user . '@' . $Worker_Dest_IP),
+            escapeshellarg($tarFile)
+        );
+        $rsync_process = Process::fromShellCommandline($rsync_command);
+        $rsync_process->setTimeout(3600);
+        try {
+            $rsync_process->run(function ($type, $buffer) use ($os_imagename) {
+                $this->logger->debug("[InstanceManager:Create_Remote_LXC]::RSYNC: " . $buffer, InstanceLogMessage::SCOPE_PRIVATE, [
+                    'instance' => $os_imagename,
                 ]);
-                $result_creation=array("state" => InstanceStateMessage::STATE_ERROR,
-                                        "uuid"=>$os_imagename,
-                                        "error" => true,
-                                        "message" => $exception->getMessage(),
-                                        "options" => [ "state" => InstanceActionMessage::ACTION_COPY2WORKER_DEV,
-                                            "error" => $exception->getMessage(),
-                                            "worker_dest_ip" => $Worker_Dest_IP
-                                        ]
-                            );
-                $this->Destroy_Remote_LXC($connection,$Worker_Dest_IP,$os_imagename);              
+            });
+            if (!$rsync_process->isSuccessful()) {
+                throw new ProcessFailedException($rsync_process);
             }
-        $this->logger->debug("[InstanceManager:Create_Remote_LXC]::Return value at end of this function:", InstanceLogMessage::SCOPE_PRIVATE,$result_creation);
-        
-        return $result_creation;
+        } catch (ProcessTimedOutException $exception) {
+            $this->logger->error("RSYNC of the LXC template timed out", InstanceLogMessage::SCOPE_PRIVATE, [
+                'error' => $exception->getMessage(),
+                'instance' => $os_imagename
+            ]);
+            $cleanup();
+            return $fail('rsync of the LXC template timed out');
+        } catch (ProcessFailedException $exception) {
+            $message = trim($exception->getProcess()->getOutput() . $exception->getProcess()->getErrorOutput());
+            $cleanup();
+            return $fail('rsync of the LXC template failed: ' . $message);
+        }
+
+        $this->logger->debug("[InstanceManager:Create_Remote_LXC]::Copy {$tarFile} finished", InstanceLogMessage::SCOPE_PRIVATE, [
+            'instance' => $os_imagename,
+        ]);
+
+        // 4. Extract on the destination, then drop the archive
+        $res = $this->remoteExec($connection, 'sudo tar xzf ' . escapeshellarg($tarFile) . ' -C /var/lib/lxc/');
+        if (!$res['success']) {
+            $cleanup();
+            return $fail('tar extraction on the destination failed: ' . $res['output']);
+        }
+
+        $this->remoteExec($connection, 'rm -f ' . escapeshellarg($tarFile));
+
+        // 5. Assign a fresh MAC address to the copied container
+        $macAddr = $this->macgen();
+        $configPath = "/var/lib/lxc/{$os_imagename}/config";
+        $sedExpr = 's/lxc.net.0.hwaddr = .*/lxc.net.0.hwaddr = ' . $macAddr . '/g';
+        $res = $this->remoteExec($connection, 'sed -e ' . escapeshellarg($sedExpr) . ' ' . escapeshellarg($configPath) . ' > ' . escapeshellarg("{$configPath}-new"));
+        if (!$res['success']) {
+            $cleanup();
+            return $fail('hwaddr update of the container config failed: ' . $res['output']);
+        }
+
+        $res = $this->remoteExec($connection, 'mv ' . escapeshellarg("{$configPath}-new") . ' ' . escapeshellarg($configPath));
+        if (!$res['success']) {
+            $cleanup();
+            return $fail('hwaddr update of the container config failed: ' . $res['output']);
+        }
+
+        $this->logger->info("Remote LXC template {$os_imagename} created on {$Worker_Dest_IP}", InstanceLogMessage::SCOPE_PRIVATE, [
+            'instance' => $os_imagename,
+            'worker_dest_ip' => $Worker_Dest_IP,
+        ]);
+
+        return [
+            "state" => InstanceStateMessage::STATE_OS_COPIED,
+            "uuid" => $os_imagename,
+            "error" => false,
+            "message" => "OK",
+            "options" => $options
+        ];
     }
 
     /**
@@ -5011,6 +5510,64 @@ private function lxc_is_running(string $lxc_name): bool
     }
 
     /**
+     * Execute a command on a remote worker through an authenticated ssh2
+     * connection and report the real exit status (unlike the legacy
+     * executeRemoteCommand(), which always returns false).
+     *
+     * @param resource $connection from an authenticated ssh connexion
+     * @param string $command      Command to run on the remote worker
+     * @return array{success: bool, output: string}
+     */
+    private function remoteExec($connection, string $command): array
+    {
+        $stream = ssh2_exec($connection, $command);
+        if (!$stream) {
+            return ['success' => false, 'output' => 'ssh2_exec failed to start the command'];
+        }
+
+        stream_set_blocking($stream, true);
+        $output = stream_get_contents($stream);
+        fclose($stream);
+        $exitStatus = ssh2_fetch_stream($stream, 1);
+
+        $this->logger->debug("[InstanceManager:remoteExec]::Remote command executed (exit status: " . var_export($exitStatus, true) . "): " . $command, InstanceLogMessage::SCOPE_PRIVATE);
+
+        return [
+            'success' => $exitStatus === 0,
+            'output' => trim((string) $output),
+        ];
+    }
+
+    /**
+     * Run a single command on a remote worker over the SSH CLI, using the
+     * same key/identity as the rsync copies.
+     *
+     * @return array{success: bool, output: string}
+     */
+    private function remoteSh(string $sshUser, string $host, string $privateKeyFile, string $remoteCommand, int $timeout = 60): array
+    {
+        $ssh_options = '-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes';
+        $command = sprintf(
+            'ssh -i %s %s %s %s',
+            escapeshellarg($privateKeyFile),
+            $ssh_options,
+            escapeshellarg($sshUser . '@' . $host),
+            escapeshellarg($remoteCommand)
+        );
+
+        $process = Process::fromShellCommandline($command);
+        $process->setTimeout($timeout);
+        try {
+            $process->mustRun();
+            return ['success' => true, 'output' => trim($process->getOutput())];
+        } catch (ProcessTimedOutException $e) {
+            return ['success' => false, 'output' => "remote command timed out after {$timeout}s"];
+        } catch (ProcessFailedException $e) {
+            return ['success' => false, 'output' => trim($e->getProcess()->getOutput() . $e->getProcess()->getErrorOutput())];
+        }
+    }
+
+    /**
      * Fonction pour exécuter une commande sur un serveur distant via SSH en utilisant une clé privée.
      *
      * @param resource $connexion
@@ -5019,7 +5576,7 @@ private function lxc_is_running(string $lxc_name): bool
      * @return string|bool            Le résultat de la commande, ou false en cas de succes
      * @throws Exception              Lève une exception en cas d'échec de connexion ou d'exécution.
      */
-    function scp($connection, $localFile, $remoteFile,$Worker_Dest_IP) {  
+    function scp($connection, $localFile, $remoteFile,$Worker_Dest_IP) {
         $this->logger->debug("[InstanceManager:scp]::Send file ".$localFile." -> ".$remoteFile, InstanceLogMessage::SCOPE_PRIVATE);
         $this->logger->info("Send ".$localFile." file via scp to ".$Worker_Dest_IP.":".$remoteFile, InstanceLogMessage::SCOPE_PRIVATE,
             [
@@ -5890,117 +6447,48 @@ private function lxc_is_running(string $lxc_name): bool
 
 
     /**
-     * Download an ISO file from the front server
-     * Supports HTTP Range-based resume on failure
+     * Download an ISO into the local cache.
      *
-     * @param string $uuid        of the instance for log and message
-     * @param string $isoSource   the filename of the iso (no path) or full URL
-     * @param string $destination the ISO file with its full path
-     * @throws \Exception When download fails after all retries
-     * @return void
+     * @param string      $uuid            For logging
+     * @param string      $isoSource       External URL or front-uploaded file name
+     * @param string      $destination     Final local path
+     * @param int|null    $expectedSize    Expected size in bytes, when known
+     * @param string|null $expectedSha256  Expected SHA-256, when known
+     *
+     * Idempotent: a final file already present is accepted as-is unless the
+     * expected size/hash prove it is corrupt. The download itself uses the
+     * streaming/.part/Range mechanism of download_file_streaming(), so an
+     * interrupted download is resumed and the file is only published under
+     * its final name once complete and verified.
+     *
+     * @throws \Exception When the download cannot be completed
      */
-    private function download_iso($uuid, $isoSource, $destination) {
-        $filesystem = new Filesystem();
-
+    private function download_iso($uuid, $isoSource, $destination, ?int $expectedSize = null, ?string $expectedSha256 = null) {
         $isoFilename = basename($isoSource);
-        
-        $partialPath = $destination . '.part';
-
-
-        // Already fully downloaded
-        if ($filesystem->exists($destination)) {
-            $this->logger->debug('[InstanceManager:download_iso]::ISO file already exists in cache.', InstanceLogMessage::SCOPE_PRIVATE, [
-                'iso'      => $isoFilename,
-                'path'     => $destination,
-                'instance' => $uuid,
-            ]);
-            return;
-        }
 
         $url = filter_var($isoSource, FILTER_VALIDATE_URL)
             ? $isoSource
             : "https://{$this->front_ip}/uploads/iso/{$isoFilename}";
 
-        $this->logger->info('[InstanceManager:download_iso]::ISO file is not in cache. Downloading...', InstanceLogMessage::SCOPE_PUBLIC, [
-            'iso'       => $isoFilename,
-            'isoSource' => $url,
-            'path'      => $destination,
-            'instance'  => $uuid,
-        ]);
-
-        $maxRetries  = 3;
-        $attempt     = 0;
-        $success     = false;
-        $startTime   = microtime(true);
-
-        while ($attempt < $maxRetries && !$success) {
-            $attempt++;
-            $resumeOffset = $filesystem->exists($partialPath) ? filesize($partialPath) : 0;
-            $attemptStart = microtime(true);
-
-            if ($resumeOffset > 0) {
-                $this->logger->info("Resuming download from byte {$resumeOffset} (attempt {$attempt}/{$maxRetries}).", InstanceLogMessage::SCOPE_PRIVATE, [
-                    'iso'      => $isoFilename,
-                    'instance' => $uuid,
-                ]);
-                $this->logger->debug("[InstanceManager:download_iso]::Resuming from {$resumeOffset} bytes (attempt {$attempt}). Elapsed: " . round($attemptStart - $startTime, 2) . 's.', InstanceLogMessage::SCOPE_PRIVATE, [
-                    'iso'        => $isoFilename,
-                    'instance'   => $uuid,
-                    'attempt'    => $attempt,
-                    'elapsed_s'  => round($attemptStart - $startTime, 2),
-                    'resume_from' => $resumeOffset,
-                ]);
-            } else {
-                $this->logger->debug("[InstanceManager:download_iso]::Starting fresh download (attempt {$attempt}/{$maxRetries}). Elapsed: " . round($attemptStart - $startTime, 2) . 's.', InstanceLogMessage::SCOPE_PRIVATE, [
-                    'iso'        => $isoFilename,
-                    'instance'   => $uuid,
-                    'attempt'    => $attempt,
-                    'elapsed_s'  => round($attemptStart - $startTime, 2),
-                ]);
-            }
-
-            $this->logger->debug("[InstanceManager:download_iso]::Download in progress for {$isoFilename}...", InstanceLogMessage::SCOPE_PRIVATE, [
-                'iso'       => $isoFilename,
-                'instance'  => $uuid,
-                'attempt'   => $attempt,
-                'partial_size_bytes' => $resumeOffset,
+        if (is_file($destination)) {
+            $this->logger->debug('[InstanceManager:download_iso]::ISO file already exists in cache, verifying it.', InstanceLogMessage::SCOPE_PRIVATE, [
+                'iso'      => $isoFilename,
+                'path'     => $destination,
+                'instance' => $uuid,
             ]);
-
-            $success = $this->download_with_range($url, $partialPath, $resumeOffset, $uuid);
-
-            $elapsed = round(microtime(true) - $attemptStart, 2);
-            $finalSize = $filesystem->exists($partialPath) ? filesize($partialPath) : 0;
-
-            if (!$success) {
-                $this->logger->warning("[InstanceManager:download_iso]::Download attempt {$attempt} failed after {$elapsed}s. " . ($attempt < $maxRetries ? "Retrying..." : "No more retries."), InstanceLogMessage::SCOPE_PRIVATE, [
-                    'iso'         => $isoFilename,
-                    'instance'    => $uuid,
-                    'attempt'     => $attempt,
-                    'elapsed_s'   => $elapsed,
-                    'partial_size' => $finalSize,
-                ]);
-            } else {
-                $this->logger->debug("[InstanceManager:download_iso]::Download attempt {$attempt} completed successfully in {$elapsed}s. Final size: {$finalSize} bytes.", InstanceLogMessage::SCOPE_PRIVATE, [
-                    'iso'         => $isoFilename,
-                    'instance'    => $uuid,
-                    'attempt'     => $attempt,
-                    'elapsed_s'   => $elapsed,
-                    'final_size'  => $finalSize,
-                ]);
-            }
+        } else {
+            $this->logger->info('[InstanceManager:download_iso]::ISO file is not in cache. Downloading...', InstanceLogMessage::SCOPE_PUBLIC, [
+                'iso'       => $isoFilename,
+                'isoSource' => $url,
+                'path'      => $destination,
+                'instance'  => $uuid,
+            ]);
         }
 
-        if (!$success) {
-            // Clean up partial file
-            if ($filesystem->exists($partialPath)) {
-                $filesystem->remove($partialPath);
-                $this->logger->debug('[InstanceManager:download_iso]::Partial ISO file removed after all retries failed.', InstanceLogMessage::SCOPE_PRIVATE, [
-                    'path'     => $partialPath,
-                    'instance' => $uuid,
-                ]);
-            }
-
-            $this->logger->error('[InstanceManager:download_iso]::Download ISO file failed after all retries!', InstanceLogMessage::SCOPE_PUBLIC, [
+        try {
+            $info = $this->download_file_streaming($url, $destination, $expectedSize, $expectedSha256, $uuid);
+        } catch (\Throwable $e) {
+            $this->logger->error('[InstanceManager:download_iso]::Download ISO file failed: ' . $e->getMessage(), InstanceLogMessage::SCOPE_PUBLIC, [
                 'iso'      => $isoFilename,
                 'url'      => $url,
                 'instance' => $uuid,
@@ -6009,29 +6497,24 @@ private function lxc_is_running(string $lxc_name): bool
             throw new \Exception("[InstanceManager:download_iso]::ISO download failed for device: " . $uuid);
         }
 
-        // Rename .part → final file once complete
-        $filesystem->rename($partialPath, $destination);
-
-        $totalElapsed = round(microtime(true) - $startTime, 2);
-        $finalSize = filesize($destination);
-
         $this->logger->info('[InstanceManager:download_iso]::ISO file downloaded successfully.', InstanceLogMessage::SCOPE_PUBLIC, [
             'iso'         => $isoFilename,
             'path'        => $destination,
             'instance'    => $uuid,
-            'final_size'  => $finalSize,
-            'total_elapsed_s' => $totalElapsed,
+            'final_size'  => $info['size'],
         ]);
     }
 
     /**
-     * Download (or resume) a file using HTTP Range requests.
+     * Download (or resume) a file using HTTP Range requests, writing
+     * directly to the .part file (the content is never held in PHP memory).
      *
      * @param string $url          Source URL
      * @param string $partialPath  Local path for the .part file
      * @param int    $offset       Byte offset to resume from (0 = fresh start)
      * @param string $uuid         For logging
-     * @return bool True on success
+     * @return bool True when the .part holds the whole file (success or
+     *              "already complete" via HTTP 416), false to retry
      */
     private function download_with_range(string $url, string $partialPath, int $offset, string $uuid): bool {
         $headers = [];
@@ -6042,19 +6525,25 @@ private function lxc_is_running(string $lxc_name): bool
 
         $lastLogBytes = 0;
 
+        // The front is reached through its internal IP, which is not present
+        // in its web server certificate: skip SSL verification for it, but
+        // verify it for any other (external) URL.
+        $verifySsl = (strpos($url, $this->front_ip) === false);
+
         $ch = curl_init($url);
         curl_setopt_array($ch, [
             CURLOPT_RETURNTRANSFER   => false,
             CURLOPT_FOLLOWLOCATION   => true,
+            CURLOPT_MAXREDIRS        => 5,
             CURLOPT_FAILONERROR      => true,
-            // The front is reached through its internal IP, which is not present
-            // in its web server certificate: skip SSL verification to allow the download.
-            CURLOPT_SSL_VERIFYPEER   => false,
-            CURLOPT_SSL_VERIFYHOST   => false,
+            CURLOPT_SSL_VERIFYPEER   => $verifySsl,
+            CURLOPT_SSL_VERIFYHOST   => $verifySsl ? 2 : 0,
             CURLOPT_CONNECTTIMEOUT   => 30,
-            CURLOPT_TIMEOUT_MS       => 600000,  // 10 minute total timeout
-            CURLOPT_LOW_SPEED_LIMIT  => 10240,        // 1 KB/s minimum speed
-            CURLOPT_LOW_SPEED_TIME   => 60,          // abort if under limit for 60s
+            // No fixed total timeout: a multi-GB file must not be bound to a
+            // constant window. A stalled transfer is aborted by the low-speed
+            // limit instead.
+            CURLOPT_LOW_SPEED_LIMIT  => 10240,        // 10 KB/s minimum speed
+            CURLOPT_LOW_SPEED_TIME   => 120,          // abort if under limit for 120s
             CURLOPT_TCP_NODELAY       => true,
             CURLOPT_BUFFERSIZE       => 65536,        // 64 KB buffer (default is 16 KB)
             // Progress callback
@@ -6113,16 +6602,53 @@ private function lxc_is_running(string $lxc_name): bool
 
         curl_setopt($ch, CURLOPT_FILE, $fp);
 
-        curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $httpCode = 0;
+        // Two passes at most: if the server answers 200 although a Range was
+        // requested, it ignored the resume — the .part is truncated and the
+        // file is re-downloaded from zero in this same call (never appended
+        // after a full 200, the file would be corrupt).
+        for ($pass = 0; $pass < 2; $pass++) {
+            curl_exec($ch);
+            $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+
+            if ($httpCode === 200 && $offset > 0 && $pass === 0) {
+                $this->logger->warning('[InstanceManager:download_with_range]::Server answered 200 although a Range was requested: re-downloading from zero.', InstanceLogMessage::SCOPE_PRIVATE, [
+                    'url'      => $url,
+                    'instance' => $uuid,
+                ]);
+                fclose($fp);
+                $fp = fopen($partialPath, 'wb');
+                if ($fp === false) {
+                    curl_close($ch);
+                    return false;
+                }
+                curl_setopt($ch, CURLOPT_FILE, $fp);
+                curl_setopt($ch, CURLOPT_HTTPHEADER, []);
+                $lastLogBytes = 0;
+                continue;
+            }
+            break;
+        }
+
         $error    = curl_error($ch);
         $totalDownloaded = curl_getinfo($ch, CURLINFO_SIZE_DOWNLOAD);
 
         curl_close($ch);
         fclose($fp);
 
+        // 416 "Range not satisfiable": the .part already holds every byte.
+        // The caller verifies the final size (and hash) before publishing.
+        if ($httpCode === 416) {
+            $this->logger->debug('[InstanceManager:download_with_range]::HTTP 416: the partial file already covers the whole range.', InstanceLogMessage::SCOPE_PRIVATE, [
+                'url'      => $url,
+                'instance' => $uuid,
+                'partial_size' => filesize($partialPath),
+            ]);
+            return true;
+        }
+
         // 200 (fresh) or 206 (partial content / resume) are both valid
-        if ($error || !in_array($httpCode, [200, 206])) {
+        if ($error || !in_array($httpCode, [200, 206], true)) {
             $this->logger->warning("[InstanceManager:download_with_range]::cURL failed. HTTP {$httpCode}: {$error}", InstanceLogMessage::SCOPE_PRIVATE, [
                 'url'      => $url,
                 'instance' => $uuid,
@@ -6136,24 +6662,106 @@ private function lxc_is_running(string $lxc_name): bool
 
     public function deleteISO(string $descriptor){
         $iso = json_decode($descriptor, true, 4096, JSON_OBJECT_AS_ARRAY);
+        if (!is_array($iso)) {
+            $iso = [];
+        }
         $this->logger->debug("[InstanceManager:deleteISO]::JSON received in deleteISO", InstanceLogMessage::SCOPE_PRIVATE, ["instance" => $iso]);
-        
-        $filename_fullpath=$this->install_directory.'/iso/'.$iso["os_imagename"];
+
+        $name = (string) ($iso["os_imagename"] ?? "");
+
+        //No uuid because we have no instance in this function
+        $options = array(
+                    "iso_filename" => $name,
+                    "state" => InstanceActionMessage::ACTION_DELETEISO,
+                    "workerIP" => $iso["Worker_Dest_IP"] ?? null,
+                    "user_id" => $iso["user_id"] ?? null
+                    );
+
+        // Input validation : a bad name must never reach a shell command or a path
+        if (!$this->isValidReferenceName($name, ['iso'])) {
+            $this->logger->error("[InstanceManager:deleteISO]::Invalid os_imagename", InstanceLogMessage::SCOPE_PRIVATE,
+                ["instance" => $name]
+            );
+            return array("uuid"=>$name,"state"=>InstanceStateMessage::STATE_ERROR,
+                "error" => true,
+                "message" => "invalid os_imagename",
+                "options" => $options + ["error" => "invalid os_imagename"]
+                );
+        }
+
+        // Idempotent: Filesystem::remove() ignores missing files. The leftover
+        // .part of an interrupted copy is cleaned up too.
+        $filename_fullpath=$this->install_directory.'/iso/'.$name;
         $this->logger->debug("[InstanceManager:deleteISO]::Delete ISO file ", InstanceLogMessage::SCOPE_PRIVATE, ["filename" => $filename_fullpath]);
-        if (file_exists($filename_fullpath)) {
-            unlink($filename_fullpath);
+        (new Filesystem())->remove([$filename_fullpath, $filename_fullpath.'.part']);
+
+        return array("uuid"=>$name,"state"=>InstanceStateMessage::STATE_ISO_DELETED ,
+        "options" => $options
+            );
+    }
+
+    /**
+     * Rename an ISO reference file on this worker (ACTION_RENAMEISO).
+     * Mirrors renameOS() for the ISO directory: the source must exist and the
+     * destination must not (no silent overwrite).
+     *
+     * @return array("state","uuid","options")
+     */
+    public function renameISO(string $descriptor, int $id): array
+    {
+        $name_received = json_decode($descriptor, true, 4096, JSON_OBJECT_AS_ARRAY);
+        if (!is_array($name_received)) {
+            $name_received = [];
+        }
+        $this->logger->debug("JSON received in renameISO", InstanceLogMessage::SCOPE_PRIVATE, ["instance" => $name_received]);
+
+        $source = (string) ($name_received['old_name'] ?? "");
+        $destination = (string) ($name_received['new_name'] ?? "");
+
+        $options = [
+            "state" => InstanceActionMessage::ACTION_RENAMEISO,
+            "old_name" => $source,
+            "new_name" => $destination,
+        ];
+
+        $errorResult = function (string $message) use ($options, $id) {
+            $this->logger->error("[InstanceManager:renameISO]::{$message}", InstanceLogMessage::SCOPE_PRIVATE, [
+                'instance' => $options['new_name'],
+                'old_name' => $options['old_name'],
+                'new_name' => $options['new_name'],
+            ]);
+            return array("uuid" => $id, "state" => InstanceStateMessage::STATE_ERROR,
+                "error" => true,
+                "message" => $message,
+                "options" => $options + ["error" => $message]
+            );
+        };
+
+        // Input validation : a bad name must never reach a shell command or a path
+        if (!$this->isValidReferenceName($source, ['iso']) || !$this->isValidReferenceName($destination, ['iso'])) {
+            return $errorResult("invalid name");
+        }
+
+        $isoDir = $this->kernel->getProjectDir() . '/iso';
+        $sourcePath = $isoDir . '/' . $source;
+        $destinationPath = $isoDir . '/' . $destination;
+
+        // The destination check comes first: PHP rename() would silently
+        // overwrite an existing file, a collision must be refused.
+        if (file_exists($destinationPath)) {
+            return $errorResult("destination ISO already exists: {$destinationPath}");
+        }
+        if (!is_file($sourcePath)) {
+            return $errorResult("source ISO not found: {$sourcePath}");
+        }
+
+        $this->logger->info("[InstanceManager:renameISO]::Rename ISO from {$sourcePath} to {$destinationPath}", InstanceLogMessage::SCOPE_PRIVATE, ['instance' => $destination]);
+        if (!rename($sourcePath, $destinationPath)) {
+            return $errorResult("rename failed from {$sourcePath} to {$destinationPath}");
         }
 
         //No uuid because we have no instance in this function
-        return array("uuid"=>$iso["os_imagename"],"state"=>InstanceStateMessage::STATE_ISO_DELETED ,
-        "options" => array(
-                    "iso_filename" => $iso["os_imagename"],
-                    "state" => InstanceActionMessage::ACTION_DELETEISO,
-                    "workerIP" => $iso["Worker_Dest_IP"],
-                    "user_id" => $iso["user_id"]
-                    )
-            
-            );
+        return array("uuid" => $id, "state" => InstanceStateMessage::STATE_RENAMED, "options" => null);
     }
 
     private function check_systemd_unit(string $unitName){   

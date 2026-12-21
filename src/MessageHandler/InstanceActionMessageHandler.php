@@ -156,6 +156,12 @@ class InstanceActionMessageHandler implements LoggerAwareInterface
                         $ReturnArray = $this->instanceManager->deleteISO($message->getContent());
                         $returnState = $ReturnArray['state'];
                         break;
+
+                case InstanceActionMessage::ACTION_RENAMEISO:
+                        $instanceType = InstanceStateMessage::TYPE_DEVICE;
+                        $ReturnArray = $this->instanceManager->renameISO($message->getContent(), $message->getUuid());
+                        $returnState = $ReturnArray['state'];
+                        break;
             }
         } catch (ProcessFailedException $e) {
             $this->logger->critical(
