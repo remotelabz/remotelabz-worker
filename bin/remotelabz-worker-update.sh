@@ -104,12 +104,102 @@ if ! grep -qE 'DeviceInfoMessage.{0,2}: +front' "$MESSAGER_CFG"; then
     echo "ATTENTION: routage DeviceInfoMessage absent de $MESSAGER_CFG, a ajouter manuellement sous \"routing:\""
 fi
 
+# Synchronise les fichiers système installés par install.sh.
+# Le sudoers est validé avant d'être remplacé pour ne pas casser les règles sudo.
+SUDOERS_SRC="$SOURCE_DIR/config/sudo/remotelabz-worker"
+SUDOERS_DST="/etc/sudoers.d/remotelabz-worker"
+if [ -f "$SUDOERS_SRC" ]; then
+    if [ ! -f "$SUDOERS_DST" ] || ! cmp -s "$SUDOERS_SRC" "$SUDOERS_DST"; then
+        [ -d /etc/sudoers.d ] || install -d -m 750 /etc/sudoers.d
+        sudoers_tmp=$(mktemp /etc/sudoers.d/.remotelabz-worker.XXXXXX)
+        cp "$SUDOERS_SRC" "$sudoers_tmp"
+        chown root:root "$sudoers_tmp"
+        chmod 440 "$sudoers_tmp"
+        if visudo -cf "$sudoers_tmp" >/dev/null 2>&1; then
+            mv -f "$sudoers_tmp" "$SUDOERS_DST"
+            chmod 440 "$SUDOERS_DST"
+            echo "Mise à jour de $SUDOERS_DST"
+        else
+            rm -f "$sudoers_tmp"
+            echo "ERREUR : $SUDOERS_SRC contient une erreur de syntaxe, $SUDOERS_DST non modifié" >&2
+        fi
+    fi
+fi
+
+# Configuration Apache : on conserve le port et le chemin d'installation locaux.
+APACHE_SRC="$SOURCE_DIR/config/apache/100-remotelabz-worker.conf"
+APACHE_DST="/etc/apache2/sites-available/100-remotelabz-worker.conf"
+if [ -f "$APACHE_SRC" ]; then
+    apache_tmp=$(mktemp)
+    cp "$APACHE_SRC" "$apache_tmp"
+    if [ -f "$APACHE_DST" ]; then
+        apache_port=$(sed -nE 's/^[[:space:]]*<VirtualHost[[:space:]]+\*:([0-9]+)>.*/\1/p' "$APACHE_DST" | head -n 1)
+        if [ -n "$apache_port" ]; then
+            sed -i -E "s/(<VirtualHost[[:space:]]+\*:)[0-9]+>/\1${apache_port}>/" "$apache_tmp"
+        fi
+    fi
+    source_dir_sed=$(printf '%s' "$SOURCE_DIR" | sed 's/[&|\\]/\\&/g')
+    sed -i "s|/opt/remotelabz-worker|${source_dir_sed}|g" "$apache_tmp"
+    if [ ! -f "$APACHE_DST" ] || ! cmp -s "$apache_tmp" "$APACHE_DST"; then
+        apache_backup=$(mktemp)
+        if [ -f "$APACHE_DST" ]; then
+            cp "$APACHE_DST" "$apache_backup"
+        fi
+        install -m 644 -o root -g root "$apache_tmp" "$APACHE_DST"
+        ln -fs "$APACHE_DST" /etc/apache2/sites-enabled/100-remotelabz-worker.conf
+        if apache2ctl configtest >/dev/null 2>&1; then
+            echo "Mise à jour de $APACHE_DST"
+            if systemctl is-active --quiet apache2; then
+                systemctl reload apache2
+            fi
+        else
+            echo "ERREUR : configuration Apache invalide, restauration de $APACHE_DST" >&2
+            if [ -s "$apache_backup" ]; then
+                install -m 644 -o root -g root "$apache_backup" "$APACHE_DST"
+            else
+                rm -f "$APACHE_DST" /etc/apache2/sites-enabled/100-remotelabz-worker.conf
+            fi
+        fi
+        rm -f "$apache_backup"
+    fi
+    rm -f "$apache_tmp"
+fi
+
+# Logrotate et tmpfiles (socket qemu-guest-agent dans /run/remotelabz)
+for pair in \
+    "config/logrotate/remotelabz-worker:/etc/logrotate.d/remotelabz-worker" \
+    "config/tmpfiles/remotelabz-worker.conf:/usr/lib/tmpfiles.d/remotelabz-worker.conf"; do
+    src="$SOURCE_DIR/${pair%%:*}"
+    dst="${pair#*:}"
+    if [ -f "$src" ] && { [ ! -f "$dst" ] || ! cmp -s "$src" "$dst"; }; then
+        [ -d "$(dirname "$dst")" ] || install -d -m 0755 "$(dirname "$dst")"
+        install -m 644 -o root -g root "$src" "$dst"
+        echo "Mise à jour de $dst"
+    fi
+done
+if [ -f "$SOURCE_DIR/config/tmpfiles/remotelabz-worker.conf" ]; then
+    systemd-tmpfiles --create "$SOURCE_DIR/config/tmpfiles/remotelabz-worker.conf" || true
+fi
+
+# Unités systemd : liens symboliques vers bin/systemd du dépôt.
+# On note les unités nouvellement ajoutées pour ne démarrer qu'elles.
+declare -a NEW_SYSTEMD_UNITS=()
 for service_file in "$SOURCE_DIR"/bin/systemd/*; do
+    [ -e "$service_file" ] || continue
     filename=$(basename "$service_file")
     target="/etc/systemd/system/$filename"
 
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        NEW_SYSTEMD_UNITS+=("$filename")
+        echo "Ajout de l'unité systemd $filename"
+    fi
+
+    if [ -L "$target" ] && [ "$(readlink -f "$target")" = "$(readlink -f "$service_file")" ]; then
+        continue
+    fi
+
     # Créer le lien symbolique
-    ln -sf "$service_file" "$target"
+    ln -sfn "$service_file" "$target"
 done
 
 # Rafraîchit /usr/local/bin/composer avec le composer.phar du dépôt : les
@@ -130,9 +220,9 @@ chown :remotelabz-worker /var/lib/lxc
 chmod g+w /var/lib/lxc
 systemctl daemon-reload
 
-# Vérifie que chaque unité systemd de bin/systemd est bien activée et démarrée.
-# Aucun restart si l'unité est déjà active.
+# Active les services/timers non encore activés (sans les démarrer ni les relancer).
 for service_file in "$SOURCE_DIR"/bin/systemd/*; do
+    [ -e "$service_file" ] || continue
     filename=$(basename "$service_file")
     unit_type="${filename##*.}"
 
@@ -146,16 +236,128 @@ for service_file in "$SOURCE_DIR"/bin/systemd/*; do
     esac
 
     enabled_state=$(systemctl is-enabled "$filename" 2>/dev/null)
-    if [ "$enabled_state" != "enabled" ] && [ "$enabled_state" != "linked" ]; then
+    if [ "$enabled_state" != "enabled" ] && [ "$enabled_state" != "linked" ] && [ "$enabled_state" != "static" ]; then
         echo "Activation de $filename (état actuel : $enabled_state)"
         systemctl enable "$filename"
     fi
-
-    active_state=$(systemctl is-active "$filename" 2>/dev/null)
-    if [ "$active_state" != "active" ]; then
-        echo "Démarrage de $filename (état actuel : $active_state)"
-        systemctl start "$filename"
-    else
-        echo "$filename est déjà actif, aucun restart"
-    fi
 done
+
+# Redémarre uniquement le service worker. Les VM, conteneurs et websockify
+# tournent dans des scopes/unités séparés : aucun autre service n'est relancé.
+echo "Redémarrage de remotelabz-worker.service"
+systemctl restart remotelabz-worker.service
+
+# Les unités qui viennent d'être ajoutées ne concernent pas d'instances en
+# cours : on peut les démarrer pour qu'elles prennent effet immédiatement.
+for filename in "${NEW_SYSTEMD_UNITS[@]}"; do
+    [ "$filename" = "remotelabz-worker.service" ] && continue
+    unit_type="${filename##*.}"
+    case "$unit_type" in
+        service|timer)
+            echo "Démarrage de la nouvelle unité $filename"
+            systemctl start "$filename" || \
+                echo "AVERTISSEMENT : impossible de démarrer $filename" >&2
+            ;;
+    esac
+done
+
+# Vérifie l'état de toutes les unités de bin/systemd sans rien redémarrer.
+echo "Vérification de l'état des unités systemd (aucun redémarrage)"
+verification_errors=0
+for service_file in "$SOURCE_DIR"/bin/systemd/*; do
+    [ -e "$service_file" ] || continue
+    filename=$(basename "$service_file")
+    unit_type="${filename##*.}"
+
+    load_state=$(systemctl show -p LoadState --value "$filename" 2>/dev/null)
+    active_state=$(systemctl show -p ActiveState --value "$filename" 2>/dev/null)
+    sub_state=$(systemctl show -p SubState --value "$filename" 2>/dev/null)
+    unit_file_state=$(systemctl show -p UnitFileState --value "$filename" 2>/dev/null)
+    service_type=$(systemctl show -p Type --value "$filename" 2>/dev/null)
+    result=$(systemctl show -p Result --value "$filename" 2>/dev/null)
+
+    if [ "$load_state" != "loaded" ]; then
+        echo "ERREUR $filename : non chargé (LoadState=$load_state)" >&2
+        verification_errors=$((verification_errors + 1))
+        continue
+    fi
+
+    case "$unit_type" in
+        service)
+            if [ "$service_type" = "oneshot" ]; then
+                if [ "$active_state" = "active" ] || [ "$active_state" = "activating" ] || [ "$result" = "success" ]; then
+                    echo "OK     $filename : $active_state/$sub_state (oneshot, résultat=$result)"
+                else
+                    echo "ERREUR $filename : $active_state/$sub_state (résultat=$result)" >&2
+                    verification_errors=$((verification_errors + 1))
+                fi
+            elif [ "$active_state" = "active" ]; then
+                echo "OK     $filename : $active_state/$sub_state"
+            else
+                echo "ERREUR $filename : $active_state/$sub_state" >&2
+                verification_errors=$((verification_errors + 1))
+            fi
+            ;;
+        timer)
+            if [ "$active_state" = "active" ]; then
+                echo "OK     $filename : $active_state/$sub_state"
+            else
+                echo "ERREUR $filename : $active_state/$sub_state" >&2
+                verification_errors=$((verification_errors + 1))
+            fi
+            ;;
+        slice)
+            echo "INFO   $filename : $active_state/$sub_state ($unit_file_state)"
+            ;;
+        *)
+            echo "INFO   $filename : $active_state/$sub_state ($unit_file_state)"
+            ;;
+    esac
+done
+
+# Une unité appartient à RemoteLabz si son nom commence par remotelabz- ou si
+# elle est placée dans l'un de nos slices (scopes qemu, services lxc/ttyd...).
+unite_remotelabz() {
+    local unit="$1" unit_slice
+    case "$unit" in
+        remotelabz-*) return 0 ;;
+    esac
+    unit_slice=$(systemctl show -p Slice --value "$unit" 2>/dev/null)
+    case "$unit_slice" in
+        remotelabz-worker-*) return 0 ;;
+    esac
+    return 1
+}
+
+# Signale les unités en échec (y compris les instances qemu/lxc/websockify/ttyd)
+# sans jamais les redémarrer.
+failed_units=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}')
+if [ -n "$failed_units" ]; then
+    echo "ATTENTION : unités systemd en échec :" >&2
+    for unit in $failed_units; do
+        echo "  - $unit" >&2
+        if unite_remotelabz "$unit"; then
+            verification_errors=$((verification_errors + 1))
+        fi
+    done
+fi
+
+instance_units=""
+for unit in $(systemctl list-units --all --no-legend --plain 'qemu-*' 'lxc-*' 'websockify-*' 'ttyd-*' 2>/dev/null | awk '{print $1}'); do
+    unit_slice=$(systemctl show -p Slice --value "$unit" 2>/dev/null)
+    case "$unit_slice" in
+        remotelabz-worker-*)
+            instance_units="${instance_units}${unit} (${unit_slice})"$'\n'
+            ;;
+    esac
+done
+if [ -n "$instance_units" ]; then
+    echo "Unités d'instances en cours (non redémarrées) :"
+    printf '%s' "$instance_units"
+fi
+
+if [ "$verification_errors" -gt 0 ]; then
+    echo "ATTENTION : $verification_errors anomalie(s) systemd détectée(s), vérifier avec systemctl status <unité>" >&2
+    exit 1
+fi
+echo "Toutes les unités systemd de bin/systemd sont fonctionnelles."
