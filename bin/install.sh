@@ -962,10 +962,24 @@ a2enmod php8.5
 systemctl restart apache2
 success "Packages installed ✔️"
 
-# Install old sudo to allow regex in sudoers
+# Les règles runtime (config/sudo/remotelabz-runtime) utilisent des wildcards
+# dans les arguments : non supportées par sudo-rs (binaire sudo par défaut sur
+# Ubuntu 25.10+/26.04). On installe explicitement le paquet GNU sudo et on
+# bascule l'alternative sur /usr/bin/sudo.ws, avec vérification : sans GNU
+# sudo actif, toute la gestion LXC/LVM/réseau du worker est cassée.
+debug "Installing GNU sudo (alternative /usr/bin/sudo.ws)"
+apt-get install -y sudo
 update-alternatives --list sudo
-update-alternatives --set sudo /usr/bin/sudo.ws
-success "Old sudo package installed ✔️"
+if ! update-alternatives --set sudo /usr/bin/sudo.ws; then
+    error "Impossible de basculer l'alternative sudo vers /usr/bin/sudo.ws"
+    exit 1
+fi
+active_sudo=$(readlink -f "$(command -v sudo)")
+if [ "$active_sudo" != "/usr/bin/sudo.ws" ]; then
+    error "Alternative sudo incohérente : binaire actif $active_sudo (attendu /usr/bin/sudo.ws)"
+    exit 1
+fi
+success "GNU sudo actif ($active_sudo) ✔️"
 
 
 # Create user remotelabz-worker and remotelabz-worker group
@@ -1013,8 +1027,33 @@ set_sysctl_param "net.ipv4.ip_forward" "1"
 success "IP configuration ✔️"
 
 debug "Adding sudo permissions for remotelabz-worker user"
-cp config/sudo/remotelabz-worker /etc/sudoers.d/
-chmod 440 /etc/sudoers.d/remotelabz-worker
+# Deux fichiers :
+#  - remotelabz-front    : liste explicite d'unités, compatible sudo-rs et GNU sudo
+#  - remotelabz-runtime  : wildcards dans les arguments, GNU sudo uniquement
+# Validation préalable de TOUT le jeu de fichiers avant de toucher à sudoers.
+sudoers_files="config/sudo/remotelabz-front config/sudo/remotelabz-runtime"
+for sudoers_file in $sudoers_files; do
+    if ! visudo -cf "$sudoers_file"; then
+        error "Syntaxe invalide dans $sudoers_file, installation des règles sudo interrompue"
+        exit 1
+    fi
+done
+for sudoers_file in $sudoers_files; do
+    sudoers_dst="/etc/sudoers.d/$(basename "$sudoers_file")"
+    if [ -f "$sudoers_dst" ]; then
+        cp -a "$sudoers_dst" "$sudoers_dst.bak.$(date +%s)"
+    fi
+    cp "$sudoers_file" "$sudoers_dst"
+    chmod 440 "$sudoers_dst"
+done
+# L'ancien fichier monolithique (regex, non lu par sudo-rs) est remplacé par
+# les deux fichiers ci-dessus : retrait avec backup pour ne pas laisser de
+# règles mortes ou divergentes.
+if [ -f /etc/sudoers.d/remotelabz-worker ]; then
+    cp -a /etc/sudoers.d/remotelabz-worker "/etc/sudoers.d/remotelabz-worker.bak.$(date +%s)"
+    rm -f /etc/sudoers.d/remotelabz-worker
+fi
+visudo -c
 success "Sudo permissions ✔️"
 
 # Composer

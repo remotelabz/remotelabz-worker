@@ -1,0 +1,54 @@
+# Sudoers RemoteLabz worker — commandes du front (arrêt/démarrage du service à distance)
+#
+# Compatible avec sudo-rs ET GNU sudo :
+#  - pas d'expressions régulières (sudo-rs ne les supporte pas),
+#  - pas de wildcard dans les arguments (sudo-rs >= 0.2.13 les rejette au parse).
+# Les unités sont donc listées explicitement : ajouter ici toute nouvelle
+# unité remotelabz-* créée dans bin/systemd/ (les slices sont statiques,
+# gérées par systemd, rien à y faire).
+#
+# Règles runtime (LVM/LXC/réseau, avec wildcards) : voir le fichier
+# remotelabz-runtime. Les deux fichiers doivent rester sans « . » ni « ~ »
+# dans leur nom (les deux implémentations ignorent ces fichiers).
+
+Cmnd_Alias REMOTELABZ_START = \
+    /usr/bin/systemctl start remotelabz-worker, \
+    /usr/bin/systemctl start remotelabz-worker.service, \
+    /usr/bin/systemctl start remotelabz-worker.timer, \
+    /usr/bin/systemctl start remotelabz-cache, \
+    /usr/bin/systemctl start remotelabz-cache.service, \
+    /usr/bin/systemctl start remotelabz-cache.timer
+
+Cmnd_Alias REMOTELABZ_STOP = \
+    /usr/bin/systemctl stop remotelabz-worker, \
+    /usr/bin/systemctl stop remotelabz-worker.service, \
+    /usr/bin/systemctl stop remotelabz-worker.timer, \
+    /usr/bin/systemctl stop remotelabz-cache, \
+    /usr/bin/systemctl stop remotelabz-cache.service, \
+    /usr/bin/systemctl stop remotelabz-cache.timer
+
+Cmnd_Alias REMOTELABZ_RESTART = \
+    /usr/bin/systemctl restart remotelabz-worker, \
+    /usr/bin/systemctl restart remotelabz-worker.service, \
+    /usr/bin/systemctl restart remotelabz-worker.timer, \
+    /usr/bin/systemctl restart remotelabz-cache, \
+    /usr/bin/systemctl restart remotelabz-cache.service, \
+    /usr/bin/systemctl restart remotelabz-cache.timer
+
+Cmnd_Alias REMOTELABZ_STATUS = \
+    /usr/bin/systemctl status remotelabz-worker, \
+    /usr/bin/systemctl status remotelabz-worker.service, \
+    /usr/bin/systemctl status remotelabz-worker.timer, \
+    /usr/bin/systemctl status remotelabz-cache, \
+    /usr/bin/systemctl status remotelabz-cache.service, \
+    /usr/bin/systemctl status remotelabz-cache.timer, \
+    /usr/bin/systemctl is-active remotelabz-worker, \
+    /usr/bin/systemctl is-active remotelabz-worker.service, \
+    /usr/bin/systemctl is-active remotelabz-worker.timer, \
+    /usr/bin/systemctl is-active remotelabz-cache, \
+    /usr/bin/systemctl is-active remotelabz-cache.service, \
+    /usr/bin/systemctl is-active remotelabz-cache.timer, \
+    /usr/bin/systemctl is-active
+
+%remotelabz-worker ALL = (ALL) NOPASSWD: REMOTELABZ_START, REMOTELABZ_STOP, REMOTELABZ_RESTART, REMOTELABZ_STATUS
+%www-data          ALL = (ALL) NOPASSWD: REMOTELABZ_START, REMOTELABZ_STOP, REMOTELABZ_RESTART, REMOTELABZ_STATUS

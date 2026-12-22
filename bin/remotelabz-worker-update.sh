@@ -104,14 +104,22 @@ if ! grep -qE 'DeviceInfoMessage.{0,2}: +front' "$MESSAGER_CFG"; then
     echo "ATTENTION: routage DeviceInfoMessage absent de $MESSAGER_CFG, a ajouter manuellement sous \"routing:\""
 fi
 
-# Synchronise les fichiers système installés par install.sh.
-# Le sudoers est validé avant d'être remplacé pour ne pas casser les règles sudo.
-SUDOERS_SRC="$SOURCE_DIR/config/sudo/remotelabz-worker"
-SUDOERS_DST="/etc/sudoers.d/remotelabz-worker"
-if [ -f "$SUDOERS_SRC" ]; then
+# Synchronise les fichiers sudoers installés par install.sh.
+# Chaque fichier est validé (visudo -cf) avant d'être remplacé, avec backup
+# de l'ancien : on ne doit jamais casser les règles sudo existantes.
+#  - remotelabz-front   : liste explicite d'unités, compatible sudo-rs et GNU sudo
+#  - remotelabz-runtime : wildcards dans les arguments, GNU sudo uniquement
+SUDOERS_DIR="/etc/sudoers.d"
+for sudoers_name in remotelabz-front remotelabz-runtime; do
+    SUDOERS_SRC="$SOURCE_DIR/config/sudo/$sudoers_name"
+    SUDOERS_DST="$SUDOERS_DIR/$sudoers_name"
+    [ -f "$SUDOERS_SRC" ] || continue
     if [ ! -f "$SUDOERS_DST" ] || ! cmp -s "$SUDOERS_SRC" "$SUDOERS_DST"; then
-        [ -d /etc/sudoers.d ] || install -d -m 750 /etc/sudoers.d
-        sudoers_tmp=$(mktemp /etc/sudoers.d/.remotelabz-worker.XXXXXX)
+        [ -d "$SUDOERS_DIR" ] || install -d -m 750 "$SUDOERS_DIR"
+        if [ -f "$SUDOERS_DST" ]; then
+            cp -a "$SUDOERS_DST" "$SUDOERS_DST.bak.$(date +%s)"
+        fi
+        sudoers_tmp=$(mktemp "$SUDOERS_DIR/.$sudoers_name.XXXXXX")
         cp "$SUDOERS_SRC" "$sudoers_tmp"
         chown root:root "$sudoers_tmp"
         chmod 440 "$sudoers_tmp"
@@ -124,7 +132,30 @@ if [ -f "$SUDOERS_SRC" ]; then
             echo "ERREUR : $SUDOERS_SRC contient une erreur de syntaxe, $SUDOERS_DST non modifié" >&2
         fi
     fi
+done
+
+# L'ancien fichier monolithique (regex, non lu par sudo-rs) est remplacé par
+# les deux fichiers ci-dessus : retrait avec backup des règles redondantes.
+if [ -f "$SUDOERS_DIR/remotelabz-worker" ]; then
+    cp -a "$SUDOERS_DIR/remotelabz-worker" "$SUDOERS_DIR/remotelabz-worker.bak.$(date +%s)"
+    rm -f "$SUDOERS_DIR/remotelabz-worker"
+    echo "Suppression de $SUDOERS_DIR/remotelabz-worker (remplacé par remotelabz-front + remotelabz-runtime)"
 fi
+
+# Les règles runtime utilisent des wildcards : GNU sudo est requis. On installe
+# le paquet si besoin et on (re)bascule l'alternative — les workers installés ou
+# upgradés (24.04 -> 26.04) avant cette correction n'avaient jamais été rattrapés.
+if [ ! -x /usr/bin/sudo.ws ]; then
+    apt-get install -y sudo || echo "AVERTISSEMENT : impossible d'installer le paquet sudo (GNU), l'alternative ne sera pas basculée" >&2
+fi
+if [ -x /usr/bin/sudo.ws ] && command -v update-alternatives >/dev/null 2>&1; then
+    update-alternatives --set sudo /usr/bin/sudo.ws || true
+fi
+
+# Les règles sudoers ciblent le groupe %remotelabz-worker : on s'assure que les
+# utilisateurs en sont membres (les anciennes installations ne le garantissaient pas).
+usermod -aG remotelabz-worker remotelabz-worker || true
+usermod -aG remotelabz-worker www-data || true
 
 # Configuration Apache : on conserve le port et le chemin d'installation locaux.
 APACHE_SRC="$SOURCE_DIR/config/apache/100-remotelabz-worker.conf"
