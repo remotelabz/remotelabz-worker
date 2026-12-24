@@ -1190,6 +1190,21 @@ cp -f "${SCRIPTPATH}"/config/apache/100-remotelabz-worker.conf /etc/apache2/site
 sed -i "s/Listen 8080/Listen ${REMOTELABZ_WORKER_PORT}/g" /etc/apache2/sites-available/100-remotelabz-worker.conf
 sed -i 's,/var/www/html/remotelabz-worker,'"${SCRIPTPATH}"',' /etc/apache2/sites-available/100-remotelabz-worker.conf
 ln -fs /etc/apache2/sites-available/100-remotelabz-worker.conf /etc/apache2/sites-enabled/100-remotelabz-worker.conf
+
+# Drop-in systemd : le durcissement Apache d'Ubuntu 26 (ProtectHome,
+# ProcSubset=pid, InaccessiblePaths=/etc/sudoers) casse l'API du worker (500
+# sur var/log et var/cache, lxc-ls vide, sudo NOPASSWD introuvable).
+APACHE_OVERRIDE_SRC="${SCRIPTPATH}/config/apache/apache2-remotelabz-worker.override.conf"
+APACHE_OVERRIDE_DIR="/etc/systemd/system/apache2.service.d"
+APACHE_OVERRIDE_DST="${APACHE_OVERRIDE_DIR}/remotelabz-worker.conf"
+if [ -f "$APACHE_OVERRIDE_SRC" ]; then
+  install -d -m 755 "$APACHE_OVERRIDE_DIR"
+  worker_var_dir="$(readlink -f "${REMOTELABZ_WORKER_PATH}")/var"
+  mkdir -p "$worker_var_dir"
+  sed "s|@WORKER_VAR_DIR@|${worker_var_dir}|g" "$APACHE_OVERRIDE_SRC" > "$APACHE_OVERRIDE_DST"
+  chmod 644 "$APACHE_OVERRIDE_DST"
+  systemctl daemon-reload
+fi
 apache2ctl restart || true
 success "Apache configured ✔️"
 

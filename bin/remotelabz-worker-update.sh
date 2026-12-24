@@ -196,6 +196,29 @@ if [ -f "$APACHE_SRC" ]; then
     rm -f "$apache_tmp"
 fi
 
+# Drop-in systemd Apache : le durcissement d'Ubuntu 26 (ProtectHome,
+# ProcSubset=pid, InaccessiblePaths=/etc/sudoers) casse l'API du worker (500
+# sur var/log et var/cache, lxc-ls vide, sudo NOPASSWD introuvable).
+APACHE_OVERRIDE_SRC="$SOURCE_DIR/config/apache/apache2-remotelabz-worker.override.conf"
+APACHE_OVERRIDE_DIR="/etc/systemd/system/apache2.service.d"
+APACHE_OVERRIDE_DST="$APACHE_OVERRIDE_DIR/remotelabz-worker.conf"
+if [ -f "$APACHE_OVERRIDE_SRC" ]; then
+    worker_var_dir="$(readlink -f "$SOURCE_DIR")/var"
+    mkdir -p "$worker_var_dir"
+    apache_override_tmp=$(mktemp)
+    sed "s|@WORKER_VAR_DIR@|${worker_var_dir}|g" "$APACHE_OVERRIDE_SRC" > "$apache_override_tmp"
+    if [ ! -f "$APACHE_OVERRIDE_DST" ] || ! cmp -s "$apache_override_tmp" "$APACHE_OVERRIDE_DST"; then
+        install -d -m 755 "$APACHE_OVERRIDE_DIR"
+        install -m 644 -o root -g root "$apache_override_tmp" "$APACHE_OVERRIDE_DST"
+        echo "Mise à jour de $APACHE_OVERRIDE_DST"
+        systemctl daemon-reload
+        if systemctl is-active --quiet apache2; then
+            systemctl restart apache2
+        fi
+    fi
+    rm -f "$apache_override_tmp"
+fi
+
 # Logrotate et tmpfiles (socket qemu-guest-agent dans /run/remotelabz)
 for pair in \
     "config/logrotate/remotelabz-worker:/etc/logrotate.d/remotelabz-worker" \
