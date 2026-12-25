@@ -5009,19 +5009,31 @@ private function lxc_is_running(string $lxc_name): bool
 
         try {
             // Idempotency: the template is already on the destination
-            $res = $this->remoteExec($connection, 'sudo lxc-ls --fast 2>/dev/null');
-            if ($res['success'] && in_array($name, array_map('trim', explode("\n", $res['output'])), true)) {
-                $this->logger->info("LXC template {$name} already present on {$destIp}, nothing to copy.", InstanceLogMessage::SCOPE_PRIVATE, [
+            $res = $this->remoteExec($connection, 'sudo lxc-ls -1 2>/dev/null');
+            $containers = $res['success'] ? array_map('trim', explode("\n", $res['output'])) : [];
+            if (in_array($name, $containers, true)) {
+                $destConfig = "/var/lib/lxc/{$name}/config";
+                $macCheck = $this->remoteExec(
+                    $connection,
+                    'sudo grep -Eq ' . escapeshellarg('^[[:space:]]*lxc\.net\.0\.hwaddr[[:space:]]*=') . ' ' . escapeshellarg($destConfig)
+                );
+                if ($macCheck['success']) {
+                    $this->logger->info("LXC template {$name} already present on {$destIp}, nothing to copy.", InstanceLogMessage::SCOPE_PRIVATE, [
+                        'instance' => $name,
+                        'worker_dest_ip' => $destIp,
+                    ]);
+                    return [
+                        "state" => InstanceStateMessage::STATE_OS_COPIED,
+                        "uuid" => $name,
+                        "error" => false,
+                        "message" => "already present",
+                        "options" => $baseOptions,
+                    ];
+                }
+                $this->logger->info("LXC template {$name} present on {$destIp} but incomplete (missing hwaddr), recreating it.", InstanceLogMessage::SCOPE_PRIVATE, [
                     'instance' => $name,
                     'worker_dest_ip' => $destIp,
                 ]);
-                return [
-                    "state" => InstanceStateMessage::STATE_OS_COPIED,
-                    "uuid" => $name,
-                    "error" => false,
-                    "message" => "already present",
-                    "options" => $baseOptions,
-                ];
             }
 
             $result_lxc = $this->Destroy_Remote_LXC($connection, $destIp, $name);
@@ -5240,7 +5252,7 @@ private function lxc_is_running(string $lxc_name): bool
         ];
 
         // Idempotent: nothing to do when the container is already gone
-        $res = $this->remoteExec($connection, 'sudo lxc-ls --fast 2>/dev/null');
+        $res = $this->remoteExec($connection, 'sudo lxc-ls -1 2>/dev/null');
         $containers = $res['success'] ? array_filter(array_map('trim', explode("\n", $res['output']))) : [];
         if (!in_array($os_imagename, $containers, true)) {
             $this->logger->debug("LXC container " . $os_imagename . " already absent on " . $Worker_Dest_IP, InstanceLogMessage::SCOPE_PRIVATE, [
@@ -5349,6 +5361,19 @@ private function lxc_is_running(string $lxc_name): bool
 
         // 2. Pack the template locally (array Process: no shell interpolation)
         $tarFile = "/var/lib/lxc/{$os_imagename}.tgz";
+        $removeLocalArchive = function () use ($tarFile, $os_imagename) {
+            if (is_file($tarFile)) {
+                if (@unlink($tarFile)) {
+                    $this->logger->debug("[InstanceManager:Create_Remote_LXC]::Local archive {$tarFile} removed", InstanceLogMessage::SCOPE_PRIVATE, [
+                        'instance' => $os_imagename,
+                    ]);
+                } else {
+                    $this->logger->warning("[InstanceManager:Create_Remote_LXC]::Failed to remove local archive {$tarFile}", InstanceLogMessage::SCOPE_PRIVATE, [
+                        'instance' => $os_imagename,
+                    ]);
+                }
+            }
+        };
         $command = [
             'tar', 'czf', $tarFile, '-C', '/var/lib/lxc/', $os_imagename
         ];
@@ -5367,6 +5392,7 @@ private function lxc_is_running(string $lxc_name): bool
                 'instance' => $os_imagename
             ]);
             $cleanup();
+            $removeLocalArchive();
             return $fail('tar backup of the template failed: ' . $exception->getMessage());
         }
 
@@ -5403,10 +5429,12 @@ private function lxc_is_running(string $lxc_name): bool
                 'instance' => $os_imagename
             ]);
             $cleanup();
+            $removeLocalArchive();
             return $fail('rsync of the LXC template timed out');
         } catch (ProcessFailedException $exception) {
             $message = trim($exception->getProcess()->getOutput() . $exception->getProcess()->getErrorOutput());
             $cleanup();
+            $removeLocalArchive();
             return $fail('rsync of the LXC template failed: ' . $message);
         }
 
@@ -5414,26 +5442,30 @@ private function lxc_is_running(string $lxc_name): bool
             'instance' => $os_imagename,
         ]);
 
+        // The source archive is no longer needed once it has been sent.
+        $removeLocalArchive();
+
         // 4. Extract on the destination, then drop the archive
         $res = $this->remoteExec($connection, 'sudo tar xzf ' . escapeshellarg($tarFile) . ' -C /var/lib/lxc/');
         if (!$res['success']) {
+            $this->remoteExec($connection, 'sudo rm -f ' . escapeshellarg($tarFile));
             $cleanup();
             return $fail('tar extraction on the destination failed: ' . $res['output']);
         }
 
-        $this->remoteExec($connection, 'rm -f ' . escapeshellarg($tarFile));
+        $this->remoteExec($connection, 'sudo rm -f ' . escapeshellarg($tarFile));
 
         // 5. Assign a fresh MAC address to the copied container
         $macAddr = $this->macgen();
         $configPath = "/var/lib/lxc/{$os_imagename}/config";
-        $sedExpr = 's/lxc.net.0.hwaddr = .*/lxc.net.0.hwaddr = ' . $macAddr . '/g';
-        $res = $this->remoteExec($connection, 'sed -e ' . escapeshellarg($sedExpr) . ' ' . escapeshellarg($configPath) . ' > ' . escapeshellarg("{$configPath}-new"));
-        if (!$res['success']) {
-            $cleanup();
-            return $fail('hwaddr update of the container config failed: ' . $res['output']);
-        }
-
-        $res = $this->remoteExec($connection, 'mv ' . escapeshellarg("{$configPath}-new") . ' ' . escapeshellarg($configPath));
+        $macLine = 'lxc.net.0.hwaddr = ' . $macAddr;
+        $sedExpr = 's/^[[:space:]]*lxc\.net\.0\.hwaddr[[:space:]]*=.*/' . $macLine . '/';
+        $updateConfigCmd =
+            'if sudo grep -Eq ' . escapeshellarg('^[[:space:]]*lxc\.net\.0\.hwaddr[[:space:]]*=') . ' ' . escapeshellarg($configPath) . '; then '
+            . 'sudo sed -i -e ' . escapeshellarg($sedExpr) . ' ' . escapeshellarg($configPath)
+            . '; else echo ' . escapeshellarg($macLine) . ' | sudo tee -a ' . escapeshellarg($configPath) . ' >/dev/null'
+            . '; fi';
+        $res = $this->remoteExec($connection, $updateConfigCmd);
         if (!$res['success']) {
             $cleanup();
             return $fail('hwaddr update of the container config failed: ' . $res['output']);
@@ -5549,8 +5581,16 @@ private function lxc_is_running(string $lxc_name): bool
             return ['success' => false, 'output' => 'ssh2_exec failed to start the command'];
         }
 
+        $stderrStream = ssh2_fetch_stream($stream, SSH2_STREAM_STDERR);
         stream_set_blocking($stream, true);
+        if ($stderrStream !== false) {
+            stream_set_blocking($stderrStream, true);
+        }
         $output = (string) stream_get_contents($stream);
+        $stderr = $stderrStream !== false ? (string) stream_get_contents($stderrStream) : '';
+        if ($stderrStream !== false) {
+            fclose($stderrStream);
+        }
         fclose($stream);
 
         $exitStatus = null;
@@ -5562,16 +5602,19 @@ private function lxc_is_running(string $lxc_name): bool
             $output = implode("\n", $lines);
         }
 
+        $stderr = trim($stderr);
+        $combinedOutput = trim(trim($output) . ($stderr !== '' ? "\n" . $stderr : ''));
+
         if ($exitStatus === null) {
             $this->logger->warning("[InstanceManager:remoteExec]::No exit status received from the remote shell: " . $command, InstanceLogMessage::SCOPE_PRIVATE);
-            return ['success' => false, 'output' => trim($output) . ' (no exit status received)'];
+            return ['success' => false, 'output' => $combinedOutput . ($combinedOutput !== '' ? ' ' : '') . '(no exit status received)'];
         }
 
         $this->logger->debug("[InstanceManager:remoteExec]::Remote command executed (exit status: " . $exitStatus . "): " . $command, InstanceLogMessage::SCOPE_PRIVATE);
 
         return [
             'success' => $exitStatus === 0,
-            'output' => trim($output),
+            'output' => $combinedOutput,
         ];
     }
 
