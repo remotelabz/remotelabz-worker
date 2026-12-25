@@ -4792,10 +4792,17 @@ private function lxc_is_running(string $lxc_name): bool
                 ];
             }
 
-            // Destination free-space check (best effort: a check failure is not fatal)
-            $res = $this->remoteSh($ssh_user, $destIp, $privateKeyFile, 'df -P --output=avail -B1 ' . escapeshellarg($remoteDir) . ' 2>/dev/null | tail -n 1');
-            if ($res['success'] && (int) trim($res['output']) < $localSize) {
-                $message = "not enough free space on {$destIp} (needed: {$localSize} bytes, available: " . trim($res['output']) . " bytes)";
+            // Destination free-space check (best effort: a check failure is not fatal).
+            // No shell pipe here: piping to tail would mask a df failure (tail exits 0),
+            // leaving an empty output that the comparison would treat as "0 bytes free"
+            // and fail the copy with a bogus "not enough free space" error.
+            $dfRes   = $this->remoteSh($ssh_user, $destIp, $privateKeyFile, 'df -P -B1 ' . escapeshellarg($remoteDir));
+            $dfLines = array_values(array_filter(array_map('trim', explode("\n", $dfRes['output']))));
+            $dfLast  = !empty($dfLines) ? array_map('trim', explode(' ', end($dfLines))) : [];
+            $available = (isset($dfLast[3]) && is_numeric($dfLast[3])) ? (int) $dfLast[3] : null;
+
+            if ($available !== null && $available < $localSize) {
+                $message = "not enough free space on {$destIp} (needed: {$localSize} bytes, available: {$available} bytes)";
                 $this->logger->error("[InstanceManager:copy2worker_file]::{$message}", InstanceLogMessage::SCOPE_PRIVATE, [
                     'instance' => $name,
                     'worker_dest_ip' => $destIp,
@@ -4807,6 +4814,12 @@ private function lxc_is_running(string $lxc_name): bool
                     "message" => $message,
                     "options" => $baseOptions + ["error" => $message],
                 ];
+            }
+            if ($available === null) {
+                $this->logger->debug("[InstanceManager:copy2worker_file]::free space check on {$destIp} unavailable, skipping it (df output: " . $dfRes['output'] . ")", InstanceLogMessage::SCOPE_PRIVATE, [
+                    'instance' => $name,
+                    'worker_dest_ip' => $destIp,
+                ]);
             }
 
             // rsync to <name>.part (--partial keeps an interrupted transfer resumable)
