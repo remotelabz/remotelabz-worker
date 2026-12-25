@@ -5540,8 +5540,10 @@ private function lxc_is_running(string $lxc_name): bool
 
         stream_set_blocking($stream, true);
         $output = stream_get_contents($stream);
-        fclose($stream);
+        // The exit status must be fetched while the stream is still open:
+        // ssh2_fetch_stream() on a closed stream throws a TypeError.
         $exitStatus = ssh2_fetch_stream($stream, 1);
+        fclose($stream);
 
         $this->logger->debug("[InstanceManager:remoteExec]::Remote command executed (exit status: " . var_export($exitStatus, true) . "): " . $command, InstanceLogMessage::SCOPE_PRIVATE);
 
