@@ -5329,6 +5329,9 @@ private function lxc_is_running(string $lxc_name): bool
         // 1. Create an empty container on the destination
         $res = $this->remoteExec($connection, 'sudo /usr/bin/lxc-create -n ' . escapeshellarg($os_imagename) . ' -t none');
         if (!$res['success']) {
+            // Best effort: lxc-create may have left a partial skeleton
+            // behind before failing; do not leave it for the next run.
+            $this->Destroy_Remote_LXC($connection, $Worker_Dest_IP, $os_imagename);
             return $fail($res['output'] !== '' ? $res['output'] : 'lxc-create failed');
         }
 
@@ -5527,29 +5530,48 @@ private function lxc_is_running(string $lxc_name): bool
      * connection and report the real exit status (unlike the legacy
      * executeRemoteCommand(), which always returns false).
      *
+     * php-ssh2 exposes no API to read the exit status of an ssh2_exec
+     * channel (ssh2_fetch_stream() only fetches substreams such as
+     * STDERR), so the command is wrapped with a marker that echoes the
+     * shell's $? back over the same stream.
+     *
      * @param resource $connection from an authenticated ssh connexion
      * @param string $command      Command to run on the remote worker
      * @return array{success: bool, output: string}
      */
     private function remoteExec($connection, string $command): array
     {
-        $stream = ssh2_exec($connection, $command);
+        $marker = '__RLZ_RC__:';
+        $wrapped = sprintf('%s; __rlz_rc__=$?; echo "%s$__rlz_rc__"', $command, $marker);
+
+        $stream = ssh2_exec($connection, $wrapped);
         if (!$stream) {
             return ['success' => false, 'output' => 'ssh2_exec failed to start the command'];
         }
 
         stream_set_blocking($stream, true);
-        $output = stream_get_contents($stream);
-        // The exit status must be fetched while the stream is still open:
-        // ssh2_fetch_stream() on a closed stream throws a TypeError.
-        $exitStatus = ssh2_fetch_stream($stream, 1);
+        $output = (string) stream_get_contents($stream);
         fclose($stream);
 
-        $this->logger->debug("[InstanceManager:remoteExec]::Remote command executed (exit status: " . var_export($exitStatus, true) . "): " . $command, InstanceLogMessage::SCOPE_PRIVATE);
+        $exitStatus = null;
+        $lines = preg_split('/\r?\n/', rtrim($output));
+        $last = end($lines);
+        if ($last !== false && str_starts_with($last, $marker)) {
+            $exitStatus = (int) substr($last, strlen($marker));
+            array_pop($lines);
+            $output = implode("\n", $lines);
+        }
+
+        if ($exitStatus === null) {
+            $this->logger->warning("[InstanceManager:remoteExec]::No exit status received from the remote shell: " . $command, InstanceLogMessage::SCOPE_PRIVATE);
+            return ['success' => false, 'output' => trim($output) . ' (no exit status received)'];
+        }
+
+        $this->logger->debug("[InstanceManager:remoteExec]::Remote command executed (exit status: " . $exitStatus . "): " . $command, InstanceLogMessage::SCOPE_PRIVATE);
 
         return [
             'success' => $exitStatus === 0,
-            'output' => trim((string) $output),
+            'output' => trim($output),
         ];
     }
 
