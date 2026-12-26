@@ -4,6 +4,49 @@ cd /opt/remotelabz-worker
 SOURCE_DIR="/opt/remotelabz-worker"
 WORK_DIR="$(pwd)"
 
+# ---------------------------------------------------------------------------
+# Statut de la mise a jour, consulte par la page Update du front (SSH).
+# Fichier : /opt/remotelabz-worker/var/update-status.json
+# ---------------------------------------------------------------------------
+UPDATE_STATUS_FILE="/opt/remotelabz-worker/var/update-status.json"
+UPDATE_LOG_FILE="/opt/remotelabz-worker/var/log/update.log"
+
+write_update_status() {
+    local state="$1"
+    local exit_code="${2:-}"
+    [ -d "$(dirname "$UPDATE_STATUS_FILE")" ] || mkdir -p "$(dirname "$UPDATE_STATUS_FILE")"
+    php -r '
+        $file = $argv[1]; $state = $argv[2]; $exitCode = $argv[3] === "" ? null : (int) $argv[3];
+        $data = is_file($file) ? (json_decode((string) file_get_contents($file), true) ?: []) : [];
+        $entry = [
+            "state" => $state,
+            "started_at" => $data["worker"]["started_at"] ?? date("c"),
+            "updated_at" => date("c"),
+        ];
+        if ($state === "done" || $state === "error") {
+            $entry["finished_at"] = date("c");
+        }
+        if ($exitCode !== null) {
+            $entry["exit_code"] = $exitCode;
+        }
+        $data["worker"] = array_merge($data["worker"] ?? [], $entry);
+        file_put_contents($file, json_encode($data, JSON_PRETTY_PRINT), LOCK_EX);
+    ' "$UPDATE_STATUS_FILE" "$state" "$exit_code" 2>/dev/null || true
+}
+
+on_exit() {
+    local code=$?
+    if [ "$code" -eq 0 ]; then
+        write_update_status "done" 0
+    else
+        write_update_status "error" "$code"
+        echo "MISE A JOUR ECHOUEE (code $code), voir $UPDATE_LOG_FILE" >&2
+    fi
+}
+trap on_exit EXIT
+write_update_status "running"
+# ---------------------------------------------------------------------------
+
 # Les dépôts sont publics : on essaie sans credentials (un token/header obsolète
 # en config globale provoque un "Username for 'https://github.com':" même sur un
 # dépôt public), puis avec la config normale si besoin (dépôt privé).

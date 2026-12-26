@@ -50,5 +50,10 @@ Cmnd_Alias REMOTELABZ_STATUS = \
     /usr/bin/systemctl is-active remotelabz-cache.timer, \
     /usr/bin/systemctl is-active
 
-%remotelabz-worker ALL = (ALL) NOPASSWD: REMOTELABZ_START, REMOTELABZ_STOP, REMOTELABZ_RESTART, REMOTELABZ_STATUS
-%www-data          ALL = (ALL) NOPASSWD: REMOTELABZ_START, REMOTELABZ_STOP, REMOTELABZ_RESTART, REMOTELABZ_STATUS
+# Lancement de la mise a jour du worker depuis la page Update du front.
+# La premiere installation de cette regle se fait manuellement, les mises a
+# jour suivantes sont resynchronisees par bin/remotelabz-worker-update.sh.
+Cmnd_Alias REMOTELABZ_UPDATE = /bin/bash /opt/remotelabz-worker/bin/remotelabz-worker-update.sh
+
+%remotelabz-worker ALL = (ALL) NOPASSWD: REMOTELABZ_START, REMOTELABZ_STOP, REMOTELABZ_RESTART, REMOTELABZ_STATUS, REMOTELABZ_UPDATE
+%www-data          ALL = (ALL) NOPASSWD: REMOTELABZ_START, REMOTELABZ_STOP, REMOTELABZ_RESTART, REMOTELABZ_STATUS, REMOTELABZ_UPDATE
