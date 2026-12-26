@@ -1,6 +1,9 @@
 #!/bin/bash
 cd /opt/remotelabz-worker
 
+export COMPOSER_ALLOW_SUPERUSER=1
+export COMPOSER_NO_INTERACTION=1
+
 SOURCE_DIR="/opt/remotelabz-worker"
 WORK_DIR="$(pwd)"
 
@@ -309,7 +312,7 @@ if [ "$(id -u)" -eq 0 ] && [ -f "$SOURCE_DIR/composer.phar" ]; then
     fi
 fi
 
-composer update
+composer update --no-interaction
 php bin/console cache:clear
 chown remotelabz-worker:www-data * -R
 chmod g+w /opt/remotelabz-worker/var -R
