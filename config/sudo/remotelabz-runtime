@@ -1,0 +1,17 @@
+# Sudoers RemoteLabz worker — runtime (LVM, LXC, réseau, copie)
+#
+# Wildcards dans les arguments (/var/lib/lxc/*) : GNU sudo uniquement.
+# Sous sudo-rs ce fichier est rejeté au parse, mais les règles du fichier
+# remotelabz-front (sans wildcard) restent actives : le front peut donc
+# toujours stopper/démarrer le service. L'alternative /usr/bin/sudo.ws
+# (GNU sudo) est garantie par bin/install.sh et bin/remotelabz-worker-update.sh.
+#
+# Le nom doit rester sans « . » ni « ~ » (les deux implémentations
+# ignorent ces fichiers).
+
+Cmnd_Alias LVM_CMD = /usr/sbin/vgs, /usr/sbin/lvs, /usr/sbin/vgdisplay, /usr/sbin/vgcreate, /usr/sbin/pvcreate, /usr/sbin/lvcreate, /usr/sbin/lvremove
+Cmnd_Alias LXC_CMD = /usr/bin/lxc-create, /usr/bin/lxc-ls, /usr/bin/lxc-destroy, /usr/bin/chown root\:remotelabz-worker /var/lib/lxc/*, /usr/bin/tar xzf /var/lib/lxc/*
+Cmnd_Alias COPY_CMD = /usr/bin/rsync
+
+%remotelabz-worker ALL = (ALL) NOPASSWD: LVM_CMD, LXC_CMD, /usr/sbin/ip, /usr/sbin/iptables, /usr/bin/ovs-vsctl, /usr/bin/systemd-run, /usr/bin/lsof, /usr/bin/ps x, /usr/sbin/findmnt, /usr/bin/mount, /usr/bin/umount, /usr/bin/rsync
+%www-data          ALL = (ALL) NOPASSWD: /usr/sbin/ip, /usr/sbin/iptables, /usr/bin/ovs-vsctl, LVM_CMD, LXC_CMD, /usr/bin/systemd-run, COPY_CMD
