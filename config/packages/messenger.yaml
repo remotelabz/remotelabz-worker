@@ -9,7 +9,8 @@ framework:
 
         transports:
             # https://symfony.com/doc/current/messenger.html#transport-configuration
-            async: '%env(MESSENGER_TRANSPORT_DSN)%'
+            # Note : le transport "async" a été retiré (comme côté front) : il n'était
+            # routé vers aucun message et créait un exchange/queue "messages" inutile.
             worker: 
                 dsn: '%env(MESSENGER_TRANSPORT_DSN)%'
                 options:
@@ -17,17 +18,20 @@ framework:
                         name: worker
                         type: direct
                     queues:
-                        #name of the queue linked to the worker
+                        # Don't forget to restart the remotelabz service and clear Symfony cache
+                        #name of the queue linked to this worker
                         messages_worker1:
                             binding_keys: [192.168.11.132]
                 retry_strategy:
+                    # Backoff exponentiel pour absorber les pics de charge :
+                    # 5 s, puis 10 s, puis 20 s (plafonné à 60 s si max_retries augmente).
                     max_retries: 3
                     # milliseconds delay
-                    delay: 2000
+                    delay: 5000
                     # causes the delay to be higher before each retry
-                    # e.g. 1 second delay, 2 seconds, 4 seconds
-                    multiplier: 1
-                    max_delay: 0
+                    # e.g. 5 seconds delay, 10 seconds, 20 seconds
+                    multiplier: 2
+                    max_delay: 60000
                     # override all of this with a service that
                     # implements Symfony\Component\Messenger\Retry\RetryStrategyInterface
                     # service: null
@@ -39,13 +43,15 @@ framework:
                     queues:
                         messages_front: ~
                 retry_strategy:
+                    # Backoff exponentiel pour absorber les pics de charge :
+                    # 5 s, puis 10 s, puis 20 s (plafonné à 60 s si max_retries augmente).
                     max_retries: 3
                     # milliseconds delay
-                    delay: 2000
+                    delay: 5000
                     # causes the delay to be higher before each retry
-                    # e.g. 1 second delay, 2 seconds, 4 seconds
-                    multiplier: 1
-                    max_delay: 0
+                    # e.g. 5 seconds delay, 10 seconds, 20 seconds
+                    multiplier: 2
+                    max_delay: 60000
                     # override all of this with a service that
                     # implements Symfony\Component\Messenger\Retry\RetryStrategyInterface
                     # service: null
